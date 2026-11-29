@@ -4,7 +4,8 @@
 > and the 3GPP reference implementation 16.3.0, and extended** (branch `asterisk-24`): Compact and
 > Header-Full format, several frames per packet, packet loss concealment, channel-aware mode, DTX,
 > multi-channel sessions, and EVS AMR-WB IO <-> AMR-WB without transcoding.
-> It **builds on [asterisk-amr](https://github.com/gongsearch/asterisk-amr) (branch `asterisk-24`)** – apply that first.
+> It applies to plain Asterisk 24 on its own; together with [asterisk-amr](https://github.com/gongsearch/asterisk-amr)
+> (branch `asterisk-24`, in either order) it also gets the EVS AMR-WB IO <-> AMR-WB translators.
 > Tested with Asterisk 24.0.0 only, including calls through a German VoLTE network (o2).
 
 This is an implementation of 3GPP TS 26.445 [Annex A](http://webapp.etsi.org/key/key.asp?GSMSpecPart1=26&GSMSpecPart2=445). Sometimes, 3GPP Enhanced Voice Services (EVS) are called [Full-HD Voice](http://www.iis.fraunhofer.de/en/ff/amm/prod/kommunikation/komm/evs.html). Qualcomm calls it Ultra HD Voice. Research papers comparing EVS with other audio codecs were published at [ICASSP 2015](http://dx.doi.org/10.1109/ICASSP.2015.7178954). Further [examples…](http://www.full-hd-voice.com/en/convince-yourself.html)
@@ -21,11 +22,13 @@ and run the transcoding module. Pass-through (format module only) does not need 
 
 ## Installing the patch
 
-Asterisk 24.0.0 with [asterisk-amr](https://github.com/gongsearch/asterisk-amr) (branch `asterisk-24`)
-applied first, because both extend the same places in the core and in `res_rtp_asterisk`, and the EVS
-AMR-WB IO <-> AMR-WB translators use `include/asterisk/amr.h`.
+Asterisk 24.0.0, plain or with [asterisk-amr](https://github.com/gongsearch/asterisk-amr) (branch
+`asterisk-24`); the two patch sets touch different lines and can be applied in either order (tested:
+both orders give identical sources, no fuzz). With asterisk-amr (its `include/asterisk/amr.h`,
+`codecs/ex_amr.h` and the VisualOn AMR-WB encoder found by `configure`), `codec_evs` also has the
+EVS AMR-WB IO <-> AMR-WB translators; without it, it has the EVS <-> slin translators only.
 
-	cd /usr/src/asterisk-24.0.0        # with asterisk-amr applied
+	cd /usr/src/asterisk-24.0.0
 	git clone --branch asterisk-24 https://github.com/gongsearch/asterisk-evs.git
 	cp --verbose --recursive ./asterisk-evs/codecs ./asterisk-evs/include ./asterisk-evs/res ./
 	patch -p0 <./asterisk-evs/codec_evs.patch
@@ -56,20 +59,6 @@ Then, in the Asterisk source tree:
 With `autoload=no` in `modules.conf`, load `res_format_attr_evs.so` and `codec_evs.so` (and the AMR
 modules), and allow `evs` on the endpoints, e.g. `allow = g722,evs,amrwb,alaw,ulaw` on a VoLTE trunk.
 
-### Building a new Asterisk version
-
-`tools/compile.sh` does all of the above for any Asterisk version: it downloads the tarball, fetches
-asterisk-amr, asterisk-evs and [asterisk-codec-align](https://github.com/gongsearch/asterisk-codec-align)
-from GitHub, dry-runs **every** patch first (nothing is changed if one does not apply, the rejects are
-listed), applies them in order, builds with the module selection of the previous tree, runs the unit
-tests of `amr.h`/`evs.h`, and loads `codec_amr`/`codec_evs` in a throw-away instance:
-
-	ASTERISK_BUILD_BASE=/opt/asterisk tools/compile.sh 24.1.0             # build and test
-	ASTERISK_BUILD_BASE=/opt/asterisk tools/compile.sh 24.1.0 --install   # backup, make install, codec_opus, restart
-
-It needs the EVS reference implementation installed (`/usr/lib/lib3gpp-evs.so`, `/usr/include/3gpp-evs`)
-and the OpenCORE/VisualOn development packages.
-
 ## Changes in this fork
 
 * **Asterisk 24 and RI 16.3.0.** The decoder follows the receiver of the reference implementation
@@ -94,7 +83,8 @@ and the OpenCORE/VisualOn development packages.
   mono); for a peer that wants several channels, NO_DATA frames are sent for channels 2..N.
 * **EVS AMR-WB IO <-> AMR-WB (A.2.4)** without transcoding: two translators repack the bit-identical
   frames and ask the EVS side for AMR-WB IO mode in the CMR byte; EVS Primary frames that arrive before
-  the switch are decoded and encoded with AMR-WB (VisualOn encoder, as in asterisk-amr).
+  the switch are decoded and encoded with AMR-WB (VisualOn encoder, as in asterisk-amr). Only built
+  together with asterisk-amr.
 * **Fixes in the original code:** a CMR from the peer was never applied (H bit); decoder output buffer
   overflow for 32/48 kHz; the encoder never sent channel-aware frames (minimum with the own receive
   preference, and the start mode was reset to a plain bit-rate); multi-channel offers were refused.

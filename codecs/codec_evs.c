@@ -1,6 +1,6 @@
 /*** MODULEINFO
 	<depend>evs</depend>
-	<depend>amr_wb_encoder</depend>
+	<use type="external">amr_wb_encoder</use>
 ***/
 
 #include "asterisk.h"
@@ -35,11 +35,18 @@
 #include "asterisk/slin.h"
 #include "ex_evs.h"
 
-/* 2026-11-29: EVS AMR-WB IO <-> AMR-WB without transcoding (TS 26.445 A.2.4) */
+/*
+ * 2026-11-29: EVS AMR-WB IO <-> AMR-WB without transcoding (TS 26.445 A.2.4). Optional: only built
+ * together with asterisk-amr (include/asterisk/amr.h, codecs/ex_amr.h, the amrwb format) and the
+ * VisualOn AMR-WB encoder; without them codec_evs has the EVS <-> slin translators only.
+ */
+#if defined(HAVE_AMR_WB_ENCODER) && __has_include("asterisk/amr.h") && __has_include("ex_amr.h")
+#define EVS_WITH_AMRWB 1
 #include <vo-amrwbenc/enc_if.h>         /* for E_IF_encode (only for EVS Primary frames) */
 #include "asterisk/amr.h"               /* canonical AMR-WB payload */
 #include "ex_amr.h"                     /* amrwb_sample */
 static struct ast_frame *(*const evs_unused_amr_sample)(void) __attribute__((unused)) = amr_sample; /* ex_amr.h has both samples */
+#endif
 
 struct evs_coder_pvt {
 	Encoder_State *encoder;
@@ -981,6 +988,7 @@ static struct ast_translator lin48toevs = {
 	.buf_size = BUFFER_SAMPLES * 2,
 };
 
+#ifdef EVS_WITH_AMRWB
 /*
  * 2026-11-29: EVS <-> AMR-WB translators (TS 26.445 A.2.4: backward interoperability with AMR-WB).
  * EVS AMR-WB IO frames are bit-identical to AMR-WB frames (sorted d(0)..d(K-1), SID as in
@@ -1194,6 +1202,7 @@ static struct ast_translator amrwbtoevs = {
 	.buffer_samples = BUFFER_SAMPLES,
 	.buf_size = 4096,
 };
+#endif /* EVS_WITH_AMRWB */
 
 static int unload_module(void)
 {
@@ -1207,8 +1216,10 @@ static int unload_module(void)
 	res |= ast_unregister_translator(&lin32toevs);
 	res |= ast_unregister_translator(&evstolin48);
 	res |= ast_unregister_translator(&lin48toevs);
+#ifdef EVS_WITH_AMRWB
 	res |= ast_unregister_translator(&evstoamrwb);
 	res |= ast_unregister_translator(&amrwbtoevs);
+#endif
 
 	return res;
 }
@@ -1226,8 +1237,10 @@ static int load_module(void)
 	res |= ast_register_translator(&lin32toevs);
 	res |= ast_register_translator(&evstolin48);
 	res |= ast_register_translator(&lin48toevs);
+#ifdef EVS_WITH_AMRWB
 	res |= ast_register_translator(&evstoamrwb);
 	res |= ast_register_translator(&amrwbtoevs);
+#endif
 
 	if (res) {
 		unload_module();

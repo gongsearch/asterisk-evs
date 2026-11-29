@@ -1,33 +1,33 @@
---- include/asterisk/format_cache.h	(Asterisk 24.0.0 + asterisk-amr)
-+++ include/asterisk/format_cache.h	(working copy)
-@@ -257,6 +257,11 @@
- extern struct ast_format *ast_format_amrwb;
+--- include/asterisk/format_cache.h	(Asterisk 24.0.0)
++++ include/asterisk/format_cache.h	(asterisk-evs)
+@@ -149,6 +149,11 @@
+ extern struct ast_format *ast_format_g719;
  
  /*!
-+ * \brief Built-in cached 3GPP EVS format.
++ * \brief Built-in cached 3GPP EVS format (asterisk-evs).
 + */
 +extern struct ast_format *ast_format_evs;
 +
 +/*!
-  * \brief Initialize format cache support within the core.
-  *
-  * \retval 0 success
---- main/codec_builtin.c	(Asterisk 24.0.0 + asterisk-amr)
-+++ main/codec_builtin.c	(working copy)
-@@ -31,6 +31,7 @@
- 
- #include "asterisk/ilbc.h"
- #include "asterisk/amr.h"
+  * \brief Built-in cached h261 format.
+  */
+ extern struct ast_format *ast_format_h261;
+--- main/codec_builtin.c	(Asterisk 24.0.0)
++++ main/codec_builtin.c	(asterisk-evs)
+@@ -37,6 +37,7 @@
+ #include "asterisk/format_cache.h"
+ #include "asterisk/frame.h"
+ #include "asterisk/smoother.h"
 +#include "asterisk/evs.h"
- #include "asterisk/logger.h"
- #include "asterisk/astobj2.h"
- #include "asterisk/codec.h"
-@@ -986,6 +987,28 @@
- 	.smooth = 0,
+ 
+ int __ast_codec_register_with_format(struct ast_codec *codec, const char *format_name,
+ 	struct ast_module *mod);
+@@ -854,6 +855,28 @@
+ 	.type = AST_MEDIA_TYPE_TEXT,
  };
  
-+
-+/* 2026-11-29: canonical Header-Full form inside Asterisk (include/asterisk/evs.h): 320 per frame */
++/* 2026-11-29: 3GPP EVS (asterisk-evs); canonical Header-Full form inside Asterisk
++ * (include/asterisk/evs.h): 320 samples per frame */
 +static int evs_samples(struct ast_frame *frame)
 +{
 +	struct evs_frame fr[EVS_MAX_FRAMES];
@@ -48,94 +48,86 @@
 +	.samples_count = evs_samples,
 +};
 +
- #define CODEC_REGISTER_AND_CACHE(codec) \
- 	({ \
- 		int __res_ ## __LINE__ = 0; \
-@@ -1018,6 +1041,8 @@
- {
- 	int res = 0;
- 
+ static struct ast_codec t140 = {
+ 	.name = "t140",
+ 	.description = "Passthrough T.140 Realtime Text",
+@@ -985,6 +1008,7 @@
+ 	res |= CODEC_REGISTER_AND_CACHE(siren14);
+ 	res |= CODEC_REGISTER_AND_CACHE(g719);
+ 	res |= CODEC_REGISTER_AND_CACHE(opus);
 +	res |= CODEC_REGISTER_AND_CACHE(evs);
-+
- 	res |= CODEC_REGISTER_AND_CACHE(amr);
- 	res |= CODEC_REGISTER_AND_CACHE(amrwb);
- 
---- main/format_cache.c	(Asterisk 24.0.0 + asterisk-amr)
-+++ main/format_cache.c	(working copy)
-@@ -236,6 +236,11 @@
- struct ast_format *ast_format_amrwb;
+ 	res |= CODEC_REGISTER_AND_CACHE(jpeg);
+ 	res |= CODEC_REGISTER_AND_CACHE(png);
+ 	res |= CODEC_REGISTER_AND_CACHE(h261);
+--- main/format_cache.c	(Asterisk 24.0.0)
++++ main/format_cache.c	(asterisk-evs)
+@@ -156,6 +156,11 @@
+ struct ast_format *ast_format_g719;
  
  /*!
-+ * \brief Built-in cached 3GPP EVS format.
++ * \brief Built-in cached 3GPP EVS format (asterisk-evs).
 + */
 +struct ast_format *ast_format_evs;
 +
 +/*!
-  * \brief Built-in cached t140 format.
+  * \brief Built-in cached h261 format.
   */
- struct ast_format *ast_format_t140;
-@@ -326,6 +331,8 @@
- 	ao2_replace(ast_format_amr, NULL);
- 	ao2_replace(ast_format_amrwb, NULL);
- 
+ struct ast_format *ast_format_h261;
+@@ -340,6 +345,7 @@
+ 	ao2_replace(ast_format_siren14, NULL);
+ 	ao2_replace(ast_format_g719, NULL);
+ 	ao2_replace(ast_format_opus, NULL);
 +	ao2_replace(ast_format_evs, NULL);
-+
- 	ao2_replace(ast_format_g723, NULL);
- 	ao2_replace(ast_format_ulaw, NULL);
- 	ao2_replace(ast_format_alaw, NULL);
-@@ -443,6 +450,8 @@
- 		ao2_replace(ast_format_siren14, format);
- 	} else if (!strcmp(name, "g719")) {
- 		ao2_replace(ast_format_g719, format);
+ 	ao2_replace(ast_format_codec2, NULL);
+ 	ao2_replace(ast_format_jpeg, NULL);
+ 	ao2_replace(ast_format_png, NULL);
+@@ -452,6 +458,8 @@
+ 		ao2_replace(ast_format_vp8, format);
+ 	} else if (!strcmp(name, "vp9")) {
+ 		ao2_replace(ast_format_vp9, format);
 +	} else if (!strcmp(name, "evs")) {
 +		ao2_replace(ast_format_evs, format);
- 	} else if (!strcmp(name, "opus")) {
- 		ao2_replace(ast_format_opus, format);
- 	} else if (!strcmp(name, "amr")) {
---- main/rtp_engine.c	(Asterisk 24.0.0 + asterisk-amr)
-+++ main/rtp_engine.c	(working copy)
-@@ -4031,6 +4031,8 @@
- 	add_static_payload(105, ast_format_t140_red, 0);   /* Real time text chat (with redundancy encoding) */
- 	add_static_payload(106, ast_format_t140, 0);     /* Real time text chat */
- 	add_static_payload(107, ast_format_opus, 0);
+ 	} else if (!strcmp(name, "red")) {
+ 		ao2_replace(ast_format_t140_red, format);
+ 	} else if (!strcmp(name, "t140")) {
+--- main/rtp_engine.c	(Asterisk 24.0.0)
++++ main/rtp_engine.c	(asterisk-evs)
+@@ -4048,6 +4048,8 @@
+ 	add_static_payload(125, ast_format_slin44, 0);
+ 	add_static_payload(126, ast_format_slin48, 0);
+ 	add_static_payload(127, ast_format_slin96, 0);
 +
-+	ast_rtp_engine_load_format(ast_format_evs); /* 3GPP EVS (asterisk-evs) */
- 	add_static_payload(108, ast_format_vp9, 0);
- 	add_static_payload(109, ast_format_h265, 0);
++	ast_rtp_engine_load_format(ast_format_evs); /* 3GPP EVS (asterisk-evs), dynamic payload type */
+ 	/* payload types above 127 are not valid */
  
---- res/res_rtp_asterisk.c	(Asterisk 24.0.0 + asterisk-amr)
-+++ res/res_rtp_asterisk.c	(working copy)
-@@ -87,6 +87,7 @@
- #include "asterisk/module.h"
- #include "asterisk/rtp_engine.h"
- #include "asterisk/amr.h"
-+#include "asterisk/evs.h"
- #include "asterisk/smoother.h"
+ 	debug_category_rtp_id = ast_debug_category_register(AST_LOG_CATEGORY_RTP);
+--- res/res_rtp_asterisk.c	(Asterisk 24.0.0)
++++ res/res_rtp_asterisk.c	(asterisk-evs)
+@@ -90,6 +90,7 @@
  #include "asterisk/uuid.h"
  #include "asterisk/test.h"
-@@ -394,6 +395,7 @@
+ #include "asterisk/data_buffer.h"
++#include "asterisk/evs.h"
+ #ifdef HAVE_PJPROJECT
+ #include "asterisk/res_pjproject.h"
+ #include "asterisk/security_events.h"
+@@ -452,6 +453,9 @@
  
- struct ast_rtp {
- 	struct amr_rx *amr_rx;
-+	unsigned char *evs_rx_buf; /* 2026-11-29: EVS payload in the canonical form, see evs_rtp_rx() */
- 	int s;
- 	/*! \note The f.subclass.format holds a ref. */
- 	struct ast_frame f;
-@@ -4455,6 +4457,7 @@
- 	/* Finally destroy ourselves */
- 	rtp->owner = NULL;
- 	ast_free(rtp->amr_rx);
-+	ast_free(rtp->evs_rx_buf);
- 	ast_free(rtp);
- 
- 	return 0;
-@@ -5454,6 +5457,100 @@
- 	return 1;
- }
+ 	struct timeval dtmfmute;
+ 	struct ast_smoother *smoother;
++	unsigned char *evs_rx_buf;   /*!< asterisk-evs: received EVS payload in the canonical form, see evs_rtp_rx() */
++	unsigned char *evs_tx_buf;   /*!< asterisk-evs: EVS payload in this leg's format, see evs_rtp_tx() */
++	struct ast_frame evs_tx_frame;
+ 	unsigned short seqno;		/*!< Sequence number, RFC 3550, page 13. */
+ 	struct ast_sched_context *sched;
+ 	struct ast_rtcp *rtcp;
+@@ -4383,6 +4387,151 @@
+  */
+ #define SSRC_MAPPING_ELEM_CMP(elem, value) ((elem).instance == (value))
  
 +/*
-+ * 2026-11-29: 3GPP EVS (TS 26.445 Annex A). Inside Asterisk the payload is Header-Full without
-+ * collision padding (include/asterisk/evs.h). A call leg with hf-only=1 uses exactly that; any
++ * 2026-11-29: 3GPP EVS (TS 26.445 Annex A, asterisk-evs). Inside Asterisk the payload is Header-Full
++ * without collision padding (include/asterisk/evs.h). A call leg with hf-only=1 uses exactly that; any
 + * other leg may send Compact payloads and gets Compact or padded Header-Full payloads.
 + */
 +#define EVS_BUF (AST_FRIENDLY_OFFSET + 1400)
@@ -194,13 +186,17 @@
 +}
 +
 +/* received EVS payload (rtp->f) into the canonical form; returns 1 to deliver nothing */
-+static int evs_rtp_rx(struct ast_rtp *rtp, int hf_only, int channels)
++static int evs_rtp_rx(struct ast_rtp_instance *instance, struct ast_rtp *rtp)
 +{
 +	struct evs_frame fr[EVS_MAX_FRAMES];
 +	unsigned char cmr;
 +	size_t len;
-+	int n, i;
++	int channels = 1, hf_only, n, i;
 +
++	hf_only = evs_leg_hf_only_rx_ch(instance, rtp->f.subclass.format, &channels);
++	if (hf_only < 0 || (hf_only == 1 && channels == 1)) {
++		return 0; /* not EVS, or a mono hf-only=1 leg: already canonical */
++	}
 +	n = evs_unpack(rtp->f.data.ptr, rtp->f.datalen, hf_only, &cmr, fr, EVS_MAX_FRAMES);
 +	if (n < 0) {
 +		return 1; /* malformed: the decoder sees a gap and conceals it */
@@ -227,92 +223,104 @@
 +	return 0;
 +}
 +
- static int rtp_raw_write(struct ast_rtp_instance *instance, struct ast_frame *frame, int codec)
++/*
++ * EVS from the canonical form into Compact / padded Header-Full (A.2.3.1) for this leg; for a
++ * multi-channel session (A.2.5) every frame-block gets NO_DATA frames for channels 2..N.
++ * *frame is replaced by rtp->evs_tx_frame if converted. Returns 1 to send nothing.
++ */
++static int evs_rtp_tx(struct ast_rtp_instance *instance, struct ast_rtp *rtp, struct ast_frame **frame, int codec)
++{
++	struct evs_frame fr[EVS_MAX_FRAMES], mc[EVS_MAX_FRAMES];
++	unsigned char cmr;
++	size_t len;
++	int channels = 1, hf_only, n, i, k;
++
++	hf_only = evs_leg_hf_only_ch(instance, codec, NULL, &channels);
++	if (hf_only < 0 || (hf_only == 1 && channels == 1)) {
++		return 0;
++	}
++	n = evs_unpack((*frame)->data.ptr, (*frame)->datalen, 1, &cmr, fr, EVS_MAX_FRAMES);
++	if (n > 0 && channels > 1) {
++		if (n * channels > EVS_MAX_FRAMES) {
++			n = EVS_MAX_FRAMES / channels;
++		}
++		for (i = 0; i < n; i++) {
++			mc[i * channels] = fr[i];
++			for (k = 1; k < channels; k++) {
++				memset(&mc[i * channels + k], 0, sizeof(mc[0]));
++				mc[i * channels + k].ft = EVS_FT_NO_DATA;
++				mc[i * channels + k].q = 1;
++			}
++		}
++		memcpy(fr, mc, sizeof(fr[0]) * n * channels);
++		n *= channels;
++	}
++	if (n <= 0 || (!rtp->evs_tx_buf && !(rtp->evs_tx_buf = ast_malloc(EVS_BUF)))) {
++		return 1;
++	}
++	len = evs_pack(rtp->evs_tx_buf + AST_FRIENDLY_OFFSET, EVS_BUF - AST_FRIENDLY_OFFSET, 0, hf_only, cmr, fr, n);
++	if (!len) {
++		return 1;
++	}
++	rtp->evs_tx_frame = **frame;
++	rtp->evs_tx_frame.data.ptr = rtp->evs_tx_buf + AST_FRIENDLY_OFFSET;
++	rtp->evs_tx_frame.offset = AST_FRIENDLY_OFFSET;
++	rtp->evs_tx_frame.datalen = len;
++	*frame = &rtp->evs_tx_frame;
++	return 0;
++}
++
+ /*! \pre instance is locked */
+ static int ast_rtp_destroy(struct ast_rtp_instance *instance)
  {
- 	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
-@@ -5467,9 +5564,10 @@
+@@ -4441,6 +4590,8 @@
+ 	}
+ 
+ 	AST_VECTOR_FREE(&rtp->transport_wide_cc.packet_statistics);
++	ast_free(rtp->evs_rx_buf);
++	ast_free(rtp->evs_tx_buf);
+ 
+ 	ao2_cleanup(rtp->lasttxformat);
+ 	ao2_cleanup(rtp->lastrxformat);
+@@ -5307,6 +5458,11 @@
+ 	}
  #endif
  
- 	struct ast_frame amr_tx_frame;
--	unsigned char amr_tx_buf[AST_FRIENDLY_OFFSET + 1100];
-+	unsigned char amr_tx_buf[EVS_BUF];
- 	int amr_wb;
- 	struct amr_cfg amr_c;
-+	int evs_tx_ch = 1;
++	/* 2026-11-29: EVS from the canonical form into this leg's payload format (asterisk-evs) */
++	if (evs_rtp_tx(instance, rtp, &frame, codec)) {
++		return 0;
++	}
++
+ 	if (frame->frametype == AST_FRAME_VOICE) {
+ 		pred = rtp->lastts + frame->samples;
  
- 	if (ast_format_cmp(frame->subclass.format, ast_format_g722) == AST_FORMAT_CMP_EQUAL) {
- 		frame->samples /= 2;
-@@ -5496,6 +5594,41 @@
- 		amr_tx_frame.offset = AST_FRIENDLY_OFFSET;
- 		amr_tx_frame.datalen = len;
- 		frame = &amr_tx_frame;
-+	} else if ((amr_wb = evs_leg_hf_only_ch(instance, codec, NULL, &evs_tx_ch)) == 0 || (amr_wb == 1 && evs_tx_ch > 1)) {
-+		/* 2026-11-29: EVS from the canonical form into Compact / padded Header-Full (A.2.3.1); for a
-+		 * multi-channel session (A.2.5) every frame-block gets NO_DATA frames for channels 2..N */
-+		const int channels = evs_tx_ch > 1 ? evs_tx_ch : 1;
-+		struct evs_frame fr[EVS_MAX_FRAMES], mc[EVS_MAX_FRAMES];
-+		unsigned char cmr;
-+		int n = evs_unpack(frame->data.ptr, frame->datalen, 1, &cmr, fr, EVS_MAX_FRAMES), i, k;
-+		size_t len;
-+
-+		if (n > 0 && channels > 1) {
-+			if (n * channels > EVS_MAX_FRAMES) {
-+				n = EVS_MAX_FRAMES / channels;
-+			}
-+			for (i = 0; i < n; i++) {
-+				mc[i * channels] = fr[i];
-+				for (k = 1; k < channels; k++) {
-+					memset(&mc[i * channels + k], 0, sizeof(mc[0]));
-+					mc[i * channels + k].ft = EVS_FT_NO_DATA;
-+					mc[i * channels + k].q = 1;
-+				}
-+			}
-+			memcpy(fr, mc, sizeof(fr[0]) * n * channels);
-+			n *= channels;
-+		}
-+		len = n > 0 ? evs_pack(amr_tx_buf + AST_FRIENDLY_OFFSET, sizeof(amr_tx_buf) - AST_FRIENDLY_OFFSET,
-+			0, amr_wb, cmr, fr, n) : 0;
-+
-+		if (!len) {
-+			return 0;
-+		}
-+		amr_tx_frame = *frame;
-+		amr_tx_frame.data.ptr = amr_tx_buf + AST_FRIENDLY_OFFSET;
-+		amr_tx_frame.offset = AST_FRIENDLY_OFFSET;
-+		amr_tx_frame.datalen = len;
-+		frame = &amr_tx_frame;
+@@ -7454,6 +7610,17 @@
+ 		return -1;
  	}
  
- #ifdef TEST_FRAMEWORK
-@@ -7668,6 +7801,16 @@
- 			&& amr_leg_cfg(instance1, bridged_payload, &wb1, &c1) && !amr_cfg_equal(&c0, &c1)) {
- 			return -1;
- 		}
-+		/* EVS: Compact payloads must not reach a hf-only=1 leg (and padding differs); multi-channel
-+		 * payloads are converted as well (A.2.5) */
-+		if (payload_type->asterisk_format && evs_format(payload_type->format)) {
-+			int rx_ch = 1, tx_ch = 1;
++	/* 2026-11-29: EVS (asterisk-evs): Compact payloads must not reach a hf-only=1 leg (and padding
++	 * differs); multi-channel payloads are converted as well (A.2.5) */
++	if (payload_type->asterisk_format && evs_format(payload_type->format)) {
++		int rx_ch = 1, tx_ch = 1;
 +
-+			if (evs_leg_hf_only_rx_ch(instance, payload_type->format, &rx_ch) != evs_leg_hf_only_ch(instance1, bridged_payload, NULL, &tx_ch)
-+				|| rx_ch != tx_ch) {
-+				return -1;
-+			}
++		if (evs_leg_hf_only_rx_ch(instance, payload_type->format, &rx_ch) != evs_leg_hf_only_ch(instance1, bridged_payload, NULL, &tx_ch)
++			|| rx_ch != tx_ch) {
++			return -1;
 +		}
- 	}
- 
- 	/*
-@@ -8481,6 +8624,14 @@
- 			&& amr_rtp_rx(rtp, amr_wb, &amr_c, &timestamp)) {
- 			return AST_LIST_FIRST(&frames) ? AST_LIST_FIRST(&frames) : &ast_null_frame;
- 		}
-+		/* 2026-11-29: EVS into the canonical Header-Full form (a mono hf-only=1 leg sends exactly that) */
-+		{
-+			int evs_ch = 1, evs_hf = evs_leg_hf_only_rx_ch(instance, rtp->f.subclass.format, &evs_ch);
++	}
 +
-+			if ((evs_hf == 0 || (evs_hf == 1 && evs_ch > 1)) && evs_rtp_rx(rtp, evs_hf, evs_ch)) {
-+				return AST_LIST_FIRST(&frames) ? AST_LIST_FIRST(&frames) : &ast_null_frame;
-+			}
-+		}
- 	}
+ 	/* If the payload coming in is not one of the negotiated ones then send it to the core, this will cause formats to change and the bridge to break */
+ 	if (ast_rtp_codecs_find_payload_code(ast_rtp_instance_get_codecs(instance1), bridged_payload) == -1) {
+ 		ast_debug_rtp(1, "(%p, %p) RTP unsupported payload type received\n", instance, instance1);
+@@ -8203,6 +8370,11 @@
+ 	rtp->f.seqno = seqno;
+ 	rtp->f.stream_num = rtp->stream_num;
  
- 	if (ast_format_get_type(rtp->f.subclass.format) == AST_MEDIA_TYPE_AUDIO) {
++	/* 2026-11-29: EVS into the canonical Header-Full form (asterisk-evs) */
++	if (evs_rtp_rx(instance, rtp)) {
++		return AST_LIST_FIRST(&frames) ? AST_LIST_FIRST(&frames) : &ast_null_frame;
++	}
++
+ 	if ((ast_format_cmp(rtp->f.subclass.format, ast_format_t140) == AST_FORMAT_CMP_EQUAL)
+ 		&& ((int)seqno - (prev_seqno + 1) > 0)
+ 		&& ((int)seqno - (prev_seqno + 1) < 10)) {

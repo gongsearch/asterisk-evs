@@ -1,6 +1,6 @@
---- build_tools/menuselect-deps.in	(Asterisk 24.0.0 + asterisk-amr)
-+++ build_tools/menuselect-deps.in	(working copy)
-@@ -11,6 +11,7 @@
+--- build_tools/menuselect-deps.in	(Asterisk 24.0.0)
++++ build_tools/menuselect-deps.in	(asterisk-evs)
+@@ -8,6 +8,7 @@
  CURL=@PBX_CURL@
  DAHDI=@PBX_DAHDI@
  DLADDR=@PBX_DLADDR@
@@ -8,9 +8,9 @@
  FLEX=@PBX_FLEX@
  FREETDS=@PBX_FREETDS@
  GENERIC_ODBC=@PBX_GENERIC_ODBC@
---- configure.ac	(Asterisk 24.0.0 + asterisk-amr)
-+++ configure.ac	(working copy)
-@@ -564,6 +564,7 @@
+--- configure.ac	(Asterisk 24.0.0)
++++ configure.ac	(asterisk-evs)
+@@ -561,6 +561,7 @@
  AST_EXT_LIB_SETUP_OPTIONAL([COROSYNC_CFG_STATE_TRACK], [A callback only in corosync 1.x], [COROSYNC], [cfg])
  AST_EXT_LIB_SETUP([CRYPT], [password and data encryption], [crypt])
  AST_EXT_LIB_SETUP([DAHDI], [DAHDI], [dahdi])
@@ -18,7 +18,7 @@
  AST_EXT_LIB_SETUP([FFMPEG], [Ffmpeg and avcodec], [avcodec])
  AST_EXT_LIB_SETUP([GSM], [External GSM], [gsm], [, use 'internal' GSM otherwise])
  AST_EXT_LIB_SETUP([ILBC], [System iLBC], [ilbc], [, use 'internal' iLBC otherwise])
-@@ -2686,6 +2687,8 @@
+@@ -2679,6 +2680,8 @@
  AST_EXT_LIB_CHECK([COROSYNC], [cpg], [cpg_join], [corosync/cpg.h], [-lcpg -lcfg])
  AST_EXT_LIB_CHECK([COROSYNC_CFG_STATE_TRACK], [cfg], [corosync_cfg_state_track], [corosync/cfg.h], [-lcfg])
  
@@ -27,9 +27,9 @@
  AST_EXT_LIB_CHECK([SPEEX], [speex], [speex_encode], [speex/speex.h], [-lm])
  
  # See if the main speex library contains the preprocess functions
---- makeopts.in	(Asterisk 24.0.0 + asterisk-amr)
-+++ makeopts.in	(working copy)
-@@ -146,6 +146,9 @@
+--- makeopts.in	(Asterisk 24.0.0)
++++ makeopts.in	(asterisk-evs)
+@@ -139,6 +139,9 @@
  CODEC2_INCLUDE=@CODEC2_INCLUDE@
  CODEC2_LIB=@CODEC2_LIB@
  
