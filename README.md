@@ -56,6 +56,20 @@ Then, in the Asterisk source tree:
 With `autoload=no` in `modules.conf`, load `res_format_attr_evs.so` and `codec_evs.so` (and the AMR
 modules), and allow `evs` on the endpoints, e.g. `allow = g722,evs,amrwb,alaw,ulaw` on a VoLTE trunk.
 
+### Building a new Asterisk version
+
+`tools/compile.sh` does all of the above for any Asterisk version: it downloads the tarball, fetches
+asterisk-amr, asterisk-evs and [asterisk-codec-align](https://github.com/gongsearch/asterisk-codec-align)
+from GitHub, dry-runs **every** patch first (nothing is changed if one does not apply, the rejects are
+listed), applies them in order, builds with the module selection of the previous tree, runs the unit
+tests of `amr.h`/`evs.h`, and loads `codec_amr`/`codec_evs` in a throw-away instance:
+
+	ASTERISK_BUILD_BASE=/opt/asterisk tools/compile.sh 24.1.0             # build and test
+	ASTERISK_BUILD_BASE=/opt/asterisk tools/compile.sh 24.1.0 --install   # backup, make install, codec_opus, restart
+
+It needs the EVS reference implementation installed (`/usr/lib/lib3gpp-evs.so`, `/usr/include/3gpp-evs`)
+and the OpenCORE/VisualOn development packages.
+
 ## Changes in this fork
 
 * **Asterisk 24 and RI 16.3.0.** The decoder follows the receiver of the reference implementation
@@ -99,6 +113,9 @@ from asterisk-amr's `tests/`):
 * `mk_rtpdump.py` – the same packets with the same loss for the reference decoder
   (`EVS_dec -VOIP_hf_only=0 16 in.rtpdump out.pcm`) as ground truth.
 * `passthrough_evs.sh` – pass-through between call legs with different formats.
+* `evs_items_test.sh` – channel-aware mode, jitter buffer (native PLC), EVS <-> AMR-WB and multi-channel against a running Asterisk.
+* `bw_evs.c` – coded audio bandwidth (NB/WB/SWB/FB, from the decoder) and energy per band of recorded EVS payloads.
+* `isolated_load_evs.sh` – load a changed `codec_evs.so` in a throw-away Asterisk instance first (a hang there would hang the live one).
 
 Interoperability: calls to a mobile phone through a German VoLTE network (o2) ran end to end in EVS
 without transcoding (Compact and Header-Full, 24.4 kbit/s, SID/DTX from the network).

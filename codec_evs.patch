@@ -129,7 +129,7 @@
  	ast_free(rtp);
  
  	return 0;
-@@ -5454,6 +5457,110 @@
+@@ -5454,6 +5457,100 @@
  	return 1;
  }
  
@@ -178,11 +178,6 @@
 +	return res;
 +}
 +
-+static int evs_leg_hf_only(struct ast_rtp_instance *instance, int code)
-+{
-+	return evs_leg_hf_only_ch(instance, code, NULL, NULL);
-+}
-+
 +static int evs_leg_hf_only_rx_ch(struct ast_rtp_instance *instance, struct ast_format *format, int *rx_ch)
 +{
 +	int res;
@@ -196,11 +191,6 @@
 +		res = evs_leg_cfg(format, rx_ch, NULL);
 +	}
 +	return res;
-+}
-+
-+static int evs_leg_hf_only_rx(struct ast_rtp_instance *instance, struct ast_format *format)
-+{
-+	return evs_leg_hf_only_rx_ch(instance, format, NULL);
 +}
 +
 +/* received EVS payload (rtp->f) into the canonical form; returns 1 to deliver nothing */
@@ -240,7 +230,7 @@
  static int rtp_raw_write(struct ast_rtp_instance *instance, struct ast_frame *frame, int codec)
  {
  	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
-@@ -5467,9 +5574,10 @@
+@@ -5467,9 +5564,10 @@
  #endif
  
  	struct ast_frame amr_tx_frame;
@@ -252,7 +242,7 @@
  
  	if (ast_format_cmp(frame->subclass.format, ast_format_g722) == AST_FORMAT_CMP_EQUAL) {
  		frame->samples /= 2;
-@@ -5496,6 +5604,41 @@
+@@ -5496,6 +5594,41 @@
  		amr_tx_frame.offset = AST_FRIENDLY_OFFSET;
  		amr_tx_frame.datalen = len;
  		frame = &amr_tx_frame;
@@ -294,7 +284,7 @@
  	}
  
  #ifdef TEST_FRAMEWORK
-@@ -7668,6 +7811,16 @@
+@@ -7668,6 +7801,16 @@
  			&& amr_leg_cfg(instance1, bridged_payload, &wb1, &c1) && !amr_cfg_equal(&c0, &c1)) {
  			return -1;
  		}
@@ -311,7 +301,7 @@
  	}
  
  	/*
-@@ -8481,6 +8634,14 @@
+@@ -8481,6 +8624,14 @@
  			&& amr_rtp_rx(rtp, amr_wb, &amr_c, &timestamp)) {
  			return AST_LIST_FIRST(&frames) ? AST_LIST_FIRST(&frames) : &ast_null_frame;
  		}
