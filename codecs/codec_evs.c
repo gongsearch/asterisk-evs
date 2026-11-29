@@ -1,5 +1,6 @@
 /*** MODULEINFO
 	<depend>evs</depend>
+	<depend>amr_wb_encoder</depend>
 ***/
 
 #include "asterisk.h"
@@ -24,52 +25,53 @@
 #include <3gpp-evs/mime.h>              /* for AMRWB_IOmode2rate, etc */
 /* mime.h must come last because typedef.h (Word16, Word32) missing */
 
-#define BUFFER_SAMPLES 5760
+#define BUFFER_SAMPLES (16 * L_FRAME48k) /* 2026-11-29: 16 frames at 48 kHz (was 5760 = 6 frames) */
 #define BUFFER_BYTES   (MAX_BITS_PER_FRAME + 7) / 8
+#define EVS_MAX_CONCEAL 5 /* lost frames (100 ms) we conceal at most per gap */
+#define EVS_RF_SLOTS 32   /* look-ahead buffer of the channel-aware mode (frames) */
 #define	EVS_SAMPLES    320
 
 /* Sample frame data */
 #include "asterisk/slin.h"
 #include "ex_evs.h"
 
-/*
- * Stores the function pointer 'sample_count' of the cached ast_codec
- * before this module was loaded. Allows to restore this previous
- * function pointer, when this module in unloaded.
- */
-static struct ast_codec *evs_codec; /* codec of the cached format */
-static int (*evs_previous_sample_counter)(struct ast_frame *frame);
-static unsigned int evs_previous_maximum_ms;
+/* 2026-11-29: EVS AMR-WB IO <-> AMR-WB without transcoding (TS 26.445 A.2.4) */
+#include <vo-amrwbenc/enc_if.h>         /* for E_IF_encode (only for EVS Primary frames) */
+#include "asterisk/amr.h"               /* canonical AMR-WB payload */
+#include "ex_amr.h"                     /* amrwb_sample */
+static struct ast_frame *(*const evs_unused_amr_sample)(void) __attribute__((unused)) = amr_sample; /* ex_amr.h has both samples */
 
 struct evs_coder_pvt {
 	Encoder_State *encoder;
 	Decoder_State *decoder;
 	short buf[BUFFER_SAMPLES];
-	float con[BUFFER_BYTES];
+	float con[L_FRAME48k]; /* 2026-11-29: one decoded frame at up to 48 kHz (was BUFFER_BYTES = 320) */
 	unsigned char fra[BUFFER_BYTES];
 	Indice ind_list[MAX_NUM_INDICES];
+	/* decoder only (2026-11-29): loss/redundancy tracking */
+	int have_seq;
+	unsigned short last_seq;
+	int last_nframes;
+	int have_ts;
+	long next_ts; /* ms, timestamp of the next frame we expect */
+	unsigned int bad_packets;
+	int plc_frames; /* frames concealed for empty (interpolated) frames since the last packet */
+	/* 2026-11-29: channel-aware mode (partial redundancy): decode with a look-ahead of the
+	 * largest partial copy offset, so a lost frame can be decoded from its partial copy */
+	int rf_mode;
+	int rf_delay;                        /* frames held back (2, 3, 5 or 7) */
+	long rf_out_ts;                      /* ms, next frame to decode */
+	unsigned short rf_last_seq;
+	int rf_have_seq;
+	unsigned char rf_present[EVS_RF_SLOTS];
+	long rf_slot_ts[EVS_RF_SLOTS];
+	struct evs_frame rf_slot[EVS_RF_SLOTS];
 };
 
-static Word16 unpack_bit(UWord8 **pt, UWord8 *mask);
 static Word16 rate2AMRWB_IOmode(Word32 rate);
 static Word16 rate2EVSmode(Word32 rate);
 static short select_mode(short Opt_AMR_WB, short Opt_RF_ON, long total_brate);
 static int select_bit_rate(int bit_rate, int max_bandwidth);
-
-/* Copy & Paste from lib_com/bitstream.c */
-static Word16 unpack_bit(UWord8 **pt, UWord8 *mask)
-{
-	Word16 bit = ((**pt & *mask) != 0);
-
-	*mask >>= 1;
-	if (*mask == 0)
-	{
-		*mask = 0x80;
-		(*pt)++;
-	}
-
-	return bit;
-}
 
 static Word16 rate2AMRWB_IOmode(Word32 rate)
 {
@@ -196,7 +198,9 @@ static int lintoevs_new(struct ast_trans_pvt *pvt)
 
 	struct evs_attr *attr = pvt->explicit_dst ?
 		ast_format_get_attribute_data(pvt->explicit_dst) : NULL;
-	const int channel_aware = attr ? MIN(attr->ch_aw_send, attr->ch_aw_recv) : -2;
+	/* 2026-11-29: the peer's ch-aw-recv (stored as ch_aw_send) alone decides whether we send partial
+	 * redundancy (was MIN with our own receive preference, which is 0 by default -> never) */
+	const int channel_aware = attr ? attr->ch_aw_send : -2;
 	const unsigned int dtx_on = attr ? MIN(attr->dtx, attr->dtx_send) : 0;
 	const int amr_wb = attr ? attr->evs_mode_switch : -1;
 	const int max_bandwidth = attr ? /* WB matches all bit-rates */
@@ -263,10 +267,20 @@ static int lintoevs_new(struct ast_trans_pvt *pvt)
 
 	/* After setting the above parameters (some set other parameters) */
 	init_encoder(apvt->encoder);
+	ast_debug(1, "EVS encoder: channel_aware=%d Opt_RF_ON=%d rf_fec_offset=%d max_bwidth=%d total_brate=%ld codec_mode=%d\n",
+		channel_aware, apvt->encoder->Opt_RF_ON, apvt->encoder->rf_fec_offset, apvt->encoder->max_bwidth,
+		(long) apvt->encoder->total_brate, apvt->encoder->codec_mode);
 
 	if (attr) {
+		/* 2026-11-29: CA offset code (Table A.3, D bits): 0..3 = offset 2, 3, 5, 7; +4 = HI */
+		const int ca_code = (apvt->encoder->rf_fec_offset <= 2 ? 0 : apvt->encoder->rf_fec_offset <= 3 ? 1
+			: apvt->encoder->rf_fec_offset <= 5 ? 2 : 3) | (apvt->encoder->rf_fec_indicator ? 4 : 0);
+
 		if (apvt->encoder->Opt_AMR_WB) {
 			attr->mode_current = 0x10 + bit_rate_amr;
+		} else if (apvt->encoder->Opt_RF_ON) {
+			/* 2026-11-29: keep the channel-aware mode in frameout (was reset to plain WB/SWB) */
+			attr->mode_current = (apvt->encoder->max_bwidth >= SWB ? 0x60 : 0x50) + ca_code;
 		} else if (apvt->encoder->max_bwidth ==  NB) {
 			attr->mode_current = 0x00 + bit_rate_evs;
 		} else if (apvt->encoder->max_bwidth ==  WB) {
@@ -287,14 +301,24 @@ static int evstolin_new(struct ast_trans_pvt *pvt)
 	struct evs_coder_pvt *apvt = pvt->pvt;
 	const unsigned int sample_rate = pvt->t->dst_codec.sample_rate;
 
-	apvt->decoder = ast_malloc(sizeof(*apvt->decoder));
+	apvt->decoder = ast_calloc(1, sizeof(*apvt->decoder));
 	if (NULL == apvt->decoder) {
 		ast_log(LOG_ERROR, "Error creating the 3GPP EVS decoder\n");
 		return -1;
 	}
 
+	/* 2026-11-29: like the receiver of the reference implementation (lib_dec/EvsRXlib.c, 16.3.0):
+	 * frames as on the wire (A.2.2.1.3), decoder initialised with the first received frame */
 	apvt->decoder->output_Fs = sample_rate;
+	apvt->decoder->bitstreamformat = VOIP_RTPDUMP;
+	apvt->decoder->amrwb_rfc4867_flag = 0;
+	apvt->decoder->sdp_hf_only = 1; /* canonical form inside Asterisk */
 	init_decoder(apvt->decoder);
+	apvt->decoder->codec_mode = 0;
+	apvt->have_seq = 0;
+	apvt->last_nframes = 1;
+	apvt->have_ts = 0;
+	apvt->bad_packets = 0;
 
 	ast_debug(3, "Created decoder (3GPP EVS) with sample rate %d\n", sample_rate);
 	return 0;
@@ -354,14 +378,17 @@ static struct ast_frame *lintoevs_frameout(struct ast_trans_pvt *pvt)
 			apvt->encoder->max_bwidth = MIN(max_bandwidth, SWB);
 		} else if (0x40 == bandwidth) {
 			apvt->encoder->max_bwidth = MIN(max_bandwidth,  FB);
-		} else if (0x50 == bandwidth) {
+		} else if (0x50 == bandwidth || 0x60 == bandwidth) {
+			/* channel-aware 13.2 kbit/s; D bits: offset 2/3/5/7 (bits 0-1) and HI/LO (bit 2) */
+			static const short offsets[4] = { 2, 3, 5, 7 };
+
 			apvt->encoder->Opt_RF_ON = 1;
 			apvt->encoder->total_brate = PRIMARYmode2rate[PRIMARY_13200];
-			apvt->encoder->max_bwidth = MIN(max_bandwidth,  WB);
-		} else if (0x60 == bandwidth) {
-			apvt->encoder->Opt_RF_ON = 1;
-			apvt->encoder->total_brate = PRIMARYmode2rate[PRIMARY_13200];
-			apvt->encoder->max_bwidth = MIN(max_bandwidth, SWB);
+			apvt->encoder->max_bwidth = MIN(max_bandwidth, 0x50 == bandwidth ? WB : SWB);
+			if (bit_rate <= 7) {
+				apvt->encoder->rf_fec_offset = MIN(offsets[bit_rate & 3], MAX_RF_FEC_OFFSET);
+				apvt->encoder->rf_fec_indicator = (bit_rate & 4) ? 1 : 0;
+			}
 		} /* else (0x70) is reserved; do nothing */
 	}
 	apvt->encoder->codec_mode = select_mode(apvt->encoder->Opt_AMR_WB,
@@ -435,112 +462,303 @@ static struct ast_frame *lintoevs_frameout(struct ast_trans_pvt *pvt)
 	return result;
 }
 
-static int evstolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
+/*
+ * Decode one frame (or conceal one, frame == NULL), following lib_dec/EvsRXlib.c of the
+ * reference implementation 16.3.0: read_indices_from_djb() parses the frame as on the wire
+ * (AMR-WB IO bits are sorted back, SID STI/CMI read, Q=0 -> bad frame), no frame -> the RI
+ * decides between concealment (SPEECH_LOST) and comfort noise (NO_DATA) from its CNG state.
+ */
+static void evs_decode_ex(struct ast_trans_pvt *pvt, struct evs_frame *frame, int partial, short next_coder_type)
 {
-	/* ToDo: 1) Packet-Loss Concealment (PLC)
-	 *       2) several frames; currently just one frame
-	 *       3) Compact format; currently only Header-Full format */
+	struct evs_coder_pvt *apvt = pvt->pvt;
+	Decoder_State *st = apvt->decoder;
+	const short n_samples = pvt->t->dst_codec.sample_rate / 50;
+
+	if (frame && frame->bits) {
+		/* AMR-WB IO SID: 35 bits, the STI bit and the 4 CMI bits follow (read by the RI) */
+		const int num_bits = (frame->amrwb && frame->ft == 9) ? 35 : frame->bits;
+
+		if (st->codec_mode != 0) {
+			read_indices_from_djb(st, frame->data, num_bits, frame->amrwb, frame->ft, frame->q, partial, next_coder_type);
+			if (partial) { /* like lib_dec/EvsRXlib.c */
+				st->codec_mode = MODE2;
+				st->use_partial_copy = 1;
+			}
+		} else if (!partial) { /* initialise the decoder with the first received frame */
+			st->ini_frame = 0;
+			st->prev_use_partial_copy = 0;
+			init_decoder(st);
+			read_indices_from_djb(st, frame->data, num_bits, frame->amrwb, frame->ft, frame->q, 0, 0);
+		}
+	} else if (st->codec_mode != 0) {
+		read_indices_from_djb(st, NULL, 0, 0, 0, 0, 0, 0);
+	}
+
+	if (st->codec_mode == MODE1) {
+		if (st->Opt_AMR_WB) {
+			amr_wb_dec(st, apvt->con);
+		} else {
+			evs_dec(st, apvt->con, FRAMEMODE_NORMAL);
+		}
+	} else if (st->codec_mode == MODE2) {
+		if (st->bfi == 0) {
+			evs_dec(st, apvt->con, FRAMEMODE_NORMAL);
+		} else if (st->bfi == 2) {
+			evs_dec(st, apvt->con, FRAMEMODE_FUTURE);
+		} else {
+			evs_dec(st, apvt->con, FRAMEMODE_MISSING);
+		}
+	}
+	if (st->codec_mode == MODE1 || st->codec_mode == MODE2) {
+		syn_output(apvt->con, n_samples, pvt->outbuf.i16 + pvt->samples);
+		if (st->ini_frame < MAX_FRAME_COUNTER) {
+			st->ini_frame++;
+		}
+	} else { /* no frame received yet */
+		memset(pvt->outbuf.i16 + pvt->samples, 0, n_samples * sizeof(short));
+	}
+	pvt->samples += n_samples;
+	pvt->datalen += n_samples * 2;
+}
+
+static void evs_decode_one(struct ast_trans_pvt *pvt, struct evs_frame *frame)
+{
+	evs_decode_ex(pvt, frame, 0, 0);
+}
+
+/* --- channel-aware mode: look-ahead buffer (like the partial copy handling of lib_dec/jbm_jb4sb.c) */
+static struct evs_frame *rf_get(struct evs_coder_pvt *apvt, long ts)
+{
+	const int i = (int) (((ts / 20) % EVS_RF_SLOTS + EVS_RF_SLOTS) % EVS_RF_SLOTS);
+
+	return (apvt->rf_present[i] && apvt->rf_slot_ts[i] == ts) ? &apvt->rf_slot[i] : NULL;
+}
+
+static void rf_put(struct evs_coder_pvt *apvt, long ts, const struct evs_frame *f)
+{
+	const int i = (int) (((ts / 20) % EVS_RF_SLOTS + EVS_RF_SLOTS) % EVS_RF_SLOTS);
+
+	apvt->rf_slot[i] = *f;
+	apvt->rf_slot_ts[i] = ts;
+	apvt->rf_present[i] = 1;
+}
+
+static void rf_drop(struct evs_coder_pvt *apvt, long ts)
+{
+	apvt->rf_present[(int) (((ts / 20) % EVS_RF_SLOTS + EVS_RF_SLOTS) % EVS_RF_SLOTS)] = 0;
+}
+
+/* partial copy offset of a received frame (0: none) */
+static short rf_offset(struct evs_frame *f)
+{
+	short type = 0, offset = 0;
+
+	if (!f || f->amrwb || f->bits != 264) { /* partial copies only at 13.2 kbit/s */
+		return 0;
+	}
+	evs_dec_previewFrame(f->data, f->bits, &type, &offset);
+	return type != RF_NO_DATA ? offset : 0;
+}
+
+/* decode all frames up to (including) ts from the look-ahead buffer */
+static void rf_decode_until(struct ast_trans_pvt *pvt, long ts)
+{
 	struct evs_coder_pvt *apvt = pvt->pvt;
 	const short n_samples = pvt->t->dst_codec.sample_rate / 50;
 
-	struct evs_attr *attr = ast_format_get_attribute_data(f->subclass.format);
-	unsigned char *in = f->data.ptr;
-	unsigned char *payload = in;
-	const frameMode bad_frame = FRAMEMODE_NORMAL;
-	unsigned int toc_byte = in[0];
-	UWord16 core_mode;
-	unsigned int num_bits;
+	while (apvt->rf_out_ts <= ts && pvt->samples + n_samples <= pvt->t->buffer_samples) {
+		struct evs_frame *f = rf_get(apvt, apvt->rf_out_ts), *next = rf_get(apvt, apvt->rf_out_ts + 20);
+		short nct = INACTIVE;
 
-	if (toc_byte & 0x80) { /* Header Type identification bit */
-		/* not Table of Content (ToC) but Change-Mode Request (CMR) */
-		if (attr && toc_byte <= 0x7f) { /* 0xff = NO_REQ */
-			attr->mode_current = toc_byte;
+		if (next && next->bits && !next->amrwb) {
+			get_NextCoderType(next->data, &nct);
 		}
-		/* next byte is ToC */
-		in++; payload++;
-		toc_byte = in[0];
-	}
+		if (f) {
+			evs_decode_ex(pvt, f->bits ? f : NULL, 0, nct);
+		} else {
+			static const short offsets[] = { 2, 3, 5, 7 };
+			struct evs_frame *pc = NULL;
+			unsigned int k;
 
-	if (toc_byte & 0x80) { /* Header Type identification bit */
-		ast_log(LOG_ERROR, "2nd CMR; bitstream is corrupted\n");
-	}
+			for (k = 0; k < sizeof(offsets) / sizeof(offsets[0]) && !pc; k++) {
+				struct evs_frame *g = rf_get(apvt, apvt->rf_out_ts + 20 * offsets[k]);
 
-	if (toc_byte & 0x40) { /* Followed bit */
-		ast_log(LOG_ERROR, "2nd frame; bitstream is corrupted\n"); /* ToDo */
-	}
-
-	core_mode = toc_byte & 0x0f;
-	if (toc_byte & 0x20) { /* EVS mode bit */
-		apvt->decoder->Opt_AMR_WB = 1;
-		apvt->decoder->bfi = !(toc_byte & 0x10); /* Quality bit */
-		apvt->decoder->total_brate = AMRWB_IOmode2rate[core_mode];
-	} else {
-		apvt->decoder->Opt_AMR_WB = 0;
-		apvt->decoder->bfi = 0; /* Bad frame indicator; ignored for EVS */
-		apvt->decoder->total_brate = PRIMARYmode2rate[core_mode];
-	}
-	/* Next byte is Payload */
-	payload++;
-
-	num_bits = apvt->decoder->total_brate / 50;
-	if (MAX_BITS_PER_FRAME < num_bits) {
-		ast_log(LOG_ERROR, "more than %d bits; bitstream is corrupted\n",
-			MAX_BITS_PER_FRAME);
-	}
-	/* AMR payload is reordered on the wire, see lib_com/mime.h
-	 * and lib_com/bitsream.c:read_indices_mime */
-	if (apvt->decoder->Opt_AMR_WB) {
-		UWord8 mask = 0x80;
-		int i;
-
-		/* Clear all bytes of the buffer */
-		for (i = 0; i < ((num_bits + 7) / 8); i = i + 1) {
-			apvt->fra[i] = 0x00;
-		}
-		for (i = 0; i < num_bits; i = i + 1) {
-			/* unpack_bit increases the payload pointer by one after 8 bits
-			 * unpack_bit shifts the mask by one after each bit */
-			int bit_value = unpack_bit(&payload, &mask);
-			/* Returns the bit position for the current bit in
-			 * the current AMR-WB mode */
-			int position = sort_ptr[core_mode][i];
-			/* Writes (|=) at its new byte (/8) and bit (%8) position from
-			 * left to right (<<7-) */
-			apvt->fra[position / 8] |= (bit_value << (7 - (position % 8)));
-		}
-		/* Unpack auxiliary bits of Silence Insertion Description (SID) frame */
-		if (apvt->decoder->total_brate == SID_1k75)
-		{
-			Word16 sti = unpack_bit(&payload, &mask);
-			Word16 cmi = unpack_bit(&payload, &mask) << 3;
-			cmi |= unpack_bit(&payload, &mask) << 2;
-			cmi |= unpack_bit(&payload, &mask) << 1;
-			cmi |= unpack_bit(&payload, &mask) << 0;
-			if (sti == 0) { /* SID_FIRST; otherwise SID_UPDATE */
-				apvt->decoder->total_brate = 0;
+				if (g && rf_offset(g) == offsets[k]) {
+					pc = g;
+				}
+			}
+			if (pc) {
+				evs_decode_ex(pvt, pc, 1, nct); /* lost frame from its partial copy (FRAMEMODE_FUTURE) */
+			} else {
+				evs_decode_ex(pvt, NULL, 0, 0); /* conceal / comfort noise */
 			}
 		}
-		payload = apvt->fra;
-		/* read_indices_from_djb could be avoided for AMR-WB, which would
-		 * avoid one round of bit-shuffling. However, many flags of the
-		 * decoder state are set by this function. Please, report this as
-		 * issue, if you are affected by this additional bit-shuffling. */
+		rf_drop(apvt, apvt->rf_out_ts);
+		apvt->rf_out_ts += 20;
+		apvt->next_ts = apvt->rf_out_ts;
 	}
-	read_indices_from_djb(apvt->decoder, payload, num_bits, 0, 0);
+}
 
-	if (apvt->decoder->Opt_AMR_WB) {
-		amr_wb_dec(apvt->decoder, apvt->con);
-	} else {
-		evs_dec(apvt->decoder, apvt->con, bad_frame);
+/* channel-aware path of evstolin_framein: returns 1 if the frames were handled here */
+static int rf_framein(struct ast_trans_pvt *pvt, struct ast_frame *f, struct evs_frame *fr, int n)
+{
+	struct evs_coder_pvt *apvt = pvt->pvt;
+	const int has_ts = ast_test_flag(f, AST_FRFLAG_HAS_TIMING_INFO);
+	long newest;
+	int i, contiguous;
+
+	if (!has_ts) {
+		return 0;
 	}
-	syn_output(apvt->con, n_samples, pvt->outbuf.i16 + pvt->samples);
+	for (i = 0; i < n; i++) {
+		const short o = rf_offset(&fr[i]);
 
-	if (apvt->decoder->ini_frame < MAX_FRAME_COUNTER) {
-		apvt->decoder->ini_frame = apvt->decoder->ini_frame + 1;
+		if (o > apvt->rf_delay && o <= 7) {
+			if (!apvt->rf_mode) {
+				apvt->rf_mode = 1;
+				apvt->rf_out_ts = f->ts + 20 * i; /* everything before was decoded already */
+				ast_debug(1, "EVS decoder: channel-aware mode, look-ahead %d frames\n", o);
+			}
+			apvt->rf_delay = o;
+		}
+	}
+	if (!apvt->rf_mode) {
+		return 0;
+	}
+	contiguous = apvt->rf_have_seq && (unsigned short) (f->seqno - apvt->rf_last_seq) == 1;
+	apvt->rf_last_seq = f->seqno;
+	apvt->rf_have_seq = 1;
+	if (f->ts < apvt->rf_out_ts - 20 * EVS_RF_SLOTS || f->ts > apvt->rf_out_ts + 20 * (EVS_RF_SLOTS + 50 * 60)) {
+		apvt->rf_out_ts = f->ts; /* new stream: resync */
+		memset(apvt->rf_present, 0, sizeof(apvt->rf_present));
+	}
+	newest = f->ts + 20 * (n - 1);
+	if (contiguous && f->ts > apvt->rf_out_ts + 20 * apvt->rf_delay + 20) {
+		/* end of a DTX pause (no loss): decode what is buffered, do not fill the pause */
+		rf_decode_until(pvt, apvt->rf_out_ts + 20 * (EVS_RF_SLOTS - 1));
+		apvt->rf_out_ts = f->ts;
+	}
+	for (i = 0; i < n; i++) {
+		const long ts = f->ts + 20 * i;
+
+		if (ts >= apvt->rf_out_ts) {
+			rf_put(apvt, ts, &fr[i]);
+		}
+	}
+	if (newest - apvt->rf_out_ts >= 20 * EVS_RF_SLOTS) { /* buffer full (long loss): catch up */
+		rf_decode_until(pvt, newest - 20 * (EVS_RF_SLOTS - 1));
+	}
+	rf_decode_until(pvt, newest - 20 * apvt->rf_delay);
+	return 1;
+}
+
+static int evstolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
+{
+	/* 2026-11-29: canonical Header-Full form (include/asterisk/evs.h), several frames per packet,
+	 * redundancy, malformed packets, packet loss (native concealment of the EVS decoder) */
+	struct evs_coder_pvt *apvt = pvt->pvt;
+	const short n_samples = pvt->t->dst_codec.sample_rate / 50;
+	struct evs_attr *attr = ast_format_get_attribute_data(f->subclass.format);
+	const int has_ts = ast_test_flag(f, AST_FRFLAG_HAS_TIMING_INFO);
+	struct evs_frame fr[EVS_MAX_FRAMES];
+	unsigned char cmr = EVS_CMR_NONE;
+	int n, i, lost = 0;
+
+	if (!f->datalen || !f->data.ptr) {
+		/* 2026-11-29: native PLC - an interpolated frame of the jitter buffer (JITTERBUFFER() on the
+		 * channel), e.g. during DTX: the decoder produces comfort noise or conceals (RI CNG state) */
+		if (apvt->rf_mode) {
+			return 0; /* the look-ahead buffer conceals (or uses partial copies) itself */
+		}
+		if (pvt->samples + n_samples <= pvt->t->buffer_samples) {
+			ast_debug(3, "EVS decoder: interpolated frame from the jitter buffer -> native PLC/CNG\n");
+			evs_decode_one(pvt, NULL);
+			apvt->plc_frames++;
+			if (apvt->have_ts) {
+				apvt->next_ts += 20;
+			}
+		}
+		return 0;
+	}
+	n = evs_unpack(f->data.ptr, f->datalen, 1, &cmr, fr, EVS_MAX_FRAMES);
+	if (n < 0) {
+		if (apvt->bad_packets++ % 500 == 0) {
+			ast_log(LOG_WARNING, "malformed EVS RTP payload (%d bytes), treated as lost (%u so far)\n",
+				f->datalen, apvt->bad_packets);
+		}
+	} else if (attr && cmr != EVS_CMR_NONE && (cmr & 0x7f) != 0x7f) {
+		attr->mode_current = cmr & 0x7f; /* change-mode request (T and D bits) for our encoder */
 	}
 
-	pvt->samples += n_samples;
-	pvt->datalen += n_samples * 2;
+	/* channel-aware mode (partial copies in the frames): look-ahead decoding */
+	if (n > 0 && rf_framein(pvt, f, fr, n)) {
+		return 0;
+	}
+
+	/* packet loss and reordering, from the RTP sequence number; only for frames from RTP
+	 * (the sample frames of the translator cost calculation all carry seqno 0) */
+	if (has_ts && apvt->have_seq) {
+		const short d = (short) ((unsigned short) f->seqno - apvt->last_seq);
+
+		if (d <= 0 && d > -100) {
+			return 0; /* duplicate or late packet: its time has passed */
+		}
+		if (d > 1 && d <= 1 + EVS_MAX_CONCEAL) {
+			lost = (d - 1) * apvt->last_nframes;
+		}
+	}
+	if (has_ts) {
+		apvt->have_seq = 1;
+		apvt->last_seq = f->seqno;
+	}
+	if (n < 0) {
+		lost += apvt->last_nframes;
+	}
+	/* frames already concealed for interpolated frames of the jitter buffer */
+	lost = lost > apvt->plc_frames ? lost - apvt->plc_frames : 0;
+	apvt->plc_frames = 0;
+	if (n > 0 && has_ts && apvt->have_ts) {
+		const long gap = (f->ts - apvt->next_ts) / 20;
+
+		if (gap < -(EVS_MAX_FRAMES + 5) || gap > 3000) {
+			apvt->have_ts = 0; /* timestamp jump (new stream): resync */
+		} else if (lost > gap) {
+			lost = gap > 0 ? gap : 0; /* redundant copies of the lost frames are in this packet */
+		}
+	}
+	if (lost > EVS_MAX_CONCEAL) {
+		lost = EVS_MAX_CONCEAL;
+	}
+
+	for (i = 0; i < lost; i++) {
+		if (pvt->samples + n_samples > pvt->t->buffer_samples) {
+			break;
+		}
+		evs_decode_one(pvt, NULL);
+		if (apvt->have_ts) {
+			apvt->next_ts += 20;
+		}
+	}
+	for (i = 0; i < n; i++) {
+		const long ts = f->ts + 20 * i;
+
+		if (has_ts && apvt->have_ts && ts < apvt->next_ts - 10) {
+			continue; /* redundant copy of a frame we already decoded */
+		}
+		if (pvt->samples + n_samples > pvt->t->buffer_samples) {
+			ast_log(LOG_WARNING, "EVS decoder: out of buffer space, %d frames dropped\n", n - i);
+			break;
+		}
+		/* SPEECH_LOST and NO_DATA entries carry no data: the decoder decides (concealment or CNG) */
+		evs_decode_one(pvt, fr[i].bits ? &fr[i] : NULL);
+		if (has_ts) {
+			apvt->next_ts = ts + 20;
+			apvt->have_ts = 1;
+		}
+	}
+	if (n > 0) {
+		apvt->last_nframes = n;
+	}
 
 	return 0;
 }
@@ -589,11 +807,12 @@ static struct ast_translator evstolin = {
 	.format = "slin",
 	.newpvt = evstolin_new,
 	.framein = evstolin_framein,
+	.native_plc = 1,
 	.destroy = evstolin_destroy,
 	.sample = evs_sample,
 	.desc_size = sizeof(struct evs_coder_pvt),
-	.buffer_samples = BUFFER_SAMPLES / 2,
-	.buf_size = BUFFER_SAMPLES,
+	.buffer_samples = BUFFER_SAMPLES,
+	.buf_size = BUFFER_SAMPLES * 2,
 };
 
 static struct ast_translator lintoevs = {
@@ -616,8 +835,8 @@ static struct ast_translator lintoevs = {
 	.destroy = lintoevs_destroy,
 	.sample = slin8_sample,
 	.desc_size = sizeof(struct evs_coder_pvt),
-	.buffer_samples = BUFFER_SAMPLES / 2,
-	.buf_size = BUFFER_SAMPLES,
+	.buffer_samples = BUFFER_SAMPLES,
+	.buf_size = BUFFER_SAMPLES * 2,
 };
 
 static struct ast_translator evstolin16 = {
@@ -636,11 +855,12 @@ static struct ast_translator evstolin16 = {
 	.format = "slin16",
 	.newpvt = evstolin_new,
 	.framein = evstolin_framein,
+	.native_plc = 1,
 	.destroy = evstolin_destroy,
 	.sample = evs_sample,
 	.desc_size = sizeof(struct evs_coder_pvt),
-	.buffer_samples = BUFFER_SAMPLES / 2,
-	.buf_size = BUFFER_SAMPLES,
+	.buffer_samples = BUFFER_SAMPLES,
+	.buf_size = BUFFER_SAMPLES * 2,
 };
 
 static struct ast_translator lin16toevs = {
@@ -663,8 +883,8 @@ static struct ast_translator lin16toevs = {
 	.destroy = lintoevs_destroy,
 	.sample = slin16_sample,
 	.desc_size = sizeof(struct evs_coder_pvt),
-	.buffer_samples = BUFFER_SAMPLES / 2,
-	.buf_size = BUFFER_SAMPLES,
+	.buffer_samples = BUFFER_SAMPLES,
+	.buf_size = BUFFER_SAMPLES * 2,
 };
 
 static struct ast_translator evstolin32 = {
@@ -683,11 +903,12 @@ static struct ast_translator evstolin32 = {
 	.format = "slin32",
 	.newpvt = evstolin_new,
 	.framein = evstolin_framein,
+	.native_plc = 1,
 	.destroy = evstolin_destroy,
 	.sample = evs_sample,
 	.desc_size = sizeof(struct evs_coder_pvt),
-	.buffer_samples = BUFFER_SAMPLES / 2,
-	.buf_size = BUFFER_SAMPLES,
+	.buffer_samples = BUFFER_SAMPLES,
+	.buf_size = BUFFER_SAMPLES * 2,
 };
 
 static struct ast_translator lin32toevs = {
@@ -709,8 +930,8 @@ static struct ast_translator lin32toevs = {
 	.frameout = lintoevs_frameout,
 	.destroy = lintoevs_destroy,
 	.desc_size = sizeof(struct evs_coder_pvt),
-	.buffer_samples = BUFFER_SAMPLES / 2,
-	.buf_size = BUFFER_SAMPLES,
+	.buffer_samples = BUFFER_SAMPLES,
+	.buf_size = BUFFER_SAMPLES * 2,
 };
 
 static struct ast_translator evstolin48 = {
@@ -729,11 +950,12 @@ static struct ast_translator evstolin48 = {
 	.format = "slin48",
 	.newpvt = evstolin_new,
 	.framein = evstolin_framein,
+	.native_plc = 1,
 	.destroy = evstolin_destroy,
 	.sample = evs_sample,
 	.desc_size = sizeof(struct evs_coder_pvt),
-	.buffer_samples = BUFFER_SAMPLES / 2,
-	.buf_size = BUFFER_SAMPLES,
+	.buffer_samples = BUFFER_SAMPLES,
+	.buf_size = BUFFER_SAMPLES * 2,
 };
 
 static struct ast_translator lin48toevs = {
@@ -755,29 +977,227 @@ static struct ast_translator lin48toevs = {
 	.frameout = lintoevs_frameout,
 	.destroy = lintoevs_destroy,
 	.desc_size = sizeof(struct evs_coder_pvt),
-	.buffer_samples = BUFFER_SAMPLES / 2,
-	.buf_size = BUFFER_SAMPLES,
+	.buffer_samples = BUFFER_SAMPLES,
+	.buf_size = BUFFER_SAMPLES * 2,
 };
 
-static int evs_sample_counter(struct ast_frame *frame)
+/*
+ * 2026-11-29: EVS <-> AMR-WB translators (TS 26.445 A.2.4: backward interoperability with AMR-WB).
+ * EVS AMR-WB IO frames are bit-identical to AMR-WB frames (sorted d(0)..d(K-1), SID as in
+ * TS 26.201), so the payload is only repacked. Towards the EVS side we request EVS AMR-WB IO
+ * in the CMR byte (A.2.2.1.1: the media sender "shall use the EVS AMR-WB IO mode"); EVS Primary
+ * frames that still arrive (before the peer switched) are decoded and encoded with AMR-WB.
+ */
+struct evsamr_pvt {
+	Decoder_State *decoder;  /* EVS Primary fallback (lazy) */
+	void *amrwb_enc;         /* VisualOn AMR-WB encoder (lazy) */
+	float con[L_FRAME48k];
+	short pcm[L_FRAME16k];
+	unsigned char amr_cmr;   /* last CMR of the AMR-WB side (0..8, 15 = none) */
+	unsigned int transcoded; /* EVS Primary frames transcoded */
+};
+
+static int evstoamrwb_new(struct ast_trans_pvt *pvt)
 {
-	return EVS_SAMPLES; /* ToDo: several frames per RTP payload (ToC) */
-	/* is this required? would limit Asterisk to Header-Full
-	 * format, because here the result of the SDP negotiation
-	 * is unknown. In Header-Full-only mode, the payloads are
-	 * not padded to identify the Compact format, see
-	 * 3GPP TS 26.445 A.2.3.2. Mhm, has anyone an idea? */
+	struct evsamr_pvt *apvt = pvt->pvt;
+
+	memset(apvt, 0, sizeof(*apvt));
+	apvt->amr_cmr = 15;
+	return 0;
 }
+
+static void evstoamrwb_destroy(struct ast_trans_pvt *pvt)
+{
+	struct evsamr_pvt *apvt = pvt->pvt;
+
+	if (apvt->decoder) {
+		destroy_decoder(apvt->decoder);
+		ast_free(apvt->decoder);
+	}
+	if (apvt->amrwb_enc) {
+		E_IF_exit(apvt->amrwb_enc);
+	}
+	if (apvt->transcoded) {
+		ast_debug(1, "EVS -> AMR-WB: %u EVS Primary frames transcoded\n", apvt->transcoded);
+	}
+}
+
+/* EVS Primary frame -> AMR-WB 23.85 frame (decode with the RI, encode with VisualOn) */
+static int evs_primary_to_amrwb(struct evsamr_pvt *apvt, struct evs_frame *in, struct amr_frame *out)
+{
+	unsigned char st[1 + 61];
+	Decoder_State *dst;
+
+	if (!apvt->decoder) {
+		if (!(apvt->decoder = ast_calloc(1, sizeof(*apvt->decoder)))) {
+			return -1;
+		}
+		apvt->decoder->output_Fs = 16000;
+		apvt->decoder->bitstreamformat = VOIP_RTPDUMP;
+		apvt->decoder->amrwb_rfc4867_flag = 0;
+		apvt->decoder->sdp_hf_only = 1;
+		init_decoder(apvt->decoder);
+		apvt->decoder->codec_mode = 0;
+	}
+	if (!apvt->amrwb_enc && !(apvt->amrwb_enc = E_IF_init())) {
+		return -1;
+	}
+	dst = apvt->decoder;
+	if (dst->codec_mode == 0) {
+		dst->ini_frame = 0;
+		dst->prev_use_partial_copy = 0;
+		init_decoder(dst);
+	}
+	read_indices_from_djb(dst, in->data, in->bits, 0, in->ft, 1, 0, 0);
+	if (dst->codec_mode == MODE1) {
+		evs_dec(dst, apvt->con, FRAMEMODE_NORMAL);
+	} else {
+		evs_dec(dst, apvt->con, dst->bfi ? FRAMEMODE_MISSING : FRAMEMODE_NORMAL);
+	}
+	syn_output(apvt->con, L_FRAME16k, apvt->pcm);
+	if (dst->ini_frame < MAX_FRAME_COUNTER) {
+		dst->ini_frame++;
+	}
+	if (E_IF_encode(apvt->amrwb_enc, 8, apvt->pcm, st, 0) <= 0) {
+		return -1;
+	}
+	apvt->transcoded++;
+	return amr_frame_from_storage(1, st, out);
+}
+
+static int evstoamrwb_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
+{
+	struct evsamr_pvt *apvt = pvt->pvt;
+	struct evs_frame in[EVS_MAX_FRAMES];
+	struct amr_frame out[AMR_MAX_FRAMES];
+	const struct amr_cfg canonical = { 0, };
+	unsigned char cmr = EVS_CMR_NONE;
+	int n, i, m = 0;
+	size_t len;
+
+	if (!f->datalen || !f->data.ptr) {
+		return 0;
+	}
+	n = evs_unpack(f->data.ptr, f->datalen, 1, &cmr, in, EVS_MAX_FRAMES);
+	if (n < 0) {
+		return 0; /* malformed: the AMR-WB receiver sees a gap */
+	}
+	if (cmr != EVS_CMR_NONE && (cmr & 0x70) == 0x10 && (cmr & 0x0f) <= 8) {
+		apvt->amr_cmr = cmr & 0x0f; /* EVS AMR-WB IO request = AMR-WB CMR */
+	}
+	for (i = 0; i < n && m < AMR_MAX_FRAMES; i++) {
+		memset(&out[m], 0, sizeof(out[m]));
+		if (in[i].amrwb || !in[i].bits) {
+			/* AMR-WB IO frame, or SPEECH_LOST / NO_DATA: same frame types in AMR-WB */
+			out[m].ft = in[i].ft;
+			out[m].q = in[i].q;
+			out[m].bits = in[i].bits;
+			memcpy(out[m].data, in[i].data, (in[i].bits + 7) / 8);
+		} else if (evs_primary_to_amrwb(apvt, &in[i], &out[m])) {
+			out[m].ft = AMR_FT_SPEECH_LOST;
+			out[m].q = 1;
+			out[m].bits = 0;
+		}
+		m++;
+	}
+	len = amr_pack(pvt->outbuf.uc + pvt->datalen, pvt->t->buf_size - pvt->datalen, 1, &canonical,
+		apvt->amr_cmr, 0, 0, out, m);
+	if (!len) {
+		return 0;
+	}
+	pvt->datalen += len;
+	pvt->samples += 320 * m;
+	return 0;
+}
+
+static int amrwbtoevs_new(struct ast_trans_pvt *pvt)
+{
+	return 0;
+}
+
+static int amrwbtoevs_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
+{
+	struct amr_frame in[AMR_MAX_FRAMES];
+	struct evs_frame out[EVS_MAX_FRAMES];
+	const struct amr_cfg canonical = { 0, };
+	unsigned int cmr = 15, ill, ilp;
+	int n, i;
+	size_t len;
+
+	if (!f->datalen || !f->data.ptr) {
+		return 0;
+	}
+	n = amr_unpack(f->data.ptr, f->datalen, 1, &canonical, &cmr, &ill, &ilp, in, AMR_MAX_FRAMES);
+	if (n < 0) {
+		return 0;
+	}
+	for (i = 0; i < n; i++) {
+		memset(&out[i], 0, sizeof(out[i]));
+		out[i].amrwb = 1;
+		out[i].ft = in[i].ft;
+		out[i].q = in[i].q;
+		out[i].bits = in[i].bits;
+		memcpy(out[i].data, in[i].data, (in[i].bits + 7) / 8);
+	}
+	/* ask the EVS peer for EVS AMR-WB IO (the mode the AMR-WB side requested, else 23.85) */
+	len = evs_pack(pvt->outbuf.uc + pvt->datalen, pvt->t->buf_size - pvt->datalen, 1, 1,
+		0x80 | 0x10 | (cmr <= 8 ? cmr : 8), out, n);
+	if (!len) {
+		return 0;
+	}
+	pvt->datalen += len;
+	pvt->samples += 320 * n;
+	return 0;
+}
+
+static struct ast_translator evstoamrwb = {
+	.table_cost = AST_TRANS_COST_LY_LY_ORIGSAMP - 100,
+	.name = "evstoamrwb",
+	.src_codec = {
+		.name = "evs",
+		.type = AST_MEDIA_TYPE_AUDIO,
+		.sample_rate = 16000,
+	},
+	.dst_codec = {
+		.name = "amrwb",
+		.type = AST_MEDIA_TYPE_AUDIO,
+		.sample_rate = 16000,
+	},
+	.format = "amrwb",
+	.newpvt = evstoamrwb_new,
+	.framein = evstoamrwb_framein,
+	.destroy = evstoamrwb_destroy,
+	.sample = evs_sample,
+	.desc_size = sizeof(struct evsamr_pvt),
+	.buffer_samples = BUFFER_SAMPLES,
+	.buf_size = 4096,
+};
+
+static struct ast_translator amrwbtoevs = {
+	.table_cost = AST_TRANS_COST_LY_LY_ORIGSAMP - 100,
+	.name = "amrwbtoevs",
+	.src_codec = {
+		.name = "amrwb",
+		.type = AST_MEDIA_TYPE_AUDIO,
+		.sample_rate = 16000,
+	},
+	.dst_codec = {
+		.name = "evs",
+		.type = AST_MEDIA_TYPE_AUDIO,
+		.sample_rate = 16000,
+	},
+	.format = "evs",
+	.newpvt = amrwbtoevs_new,
+	.framein = amrwbtoevs_framein,
+	.sample = amrwb_sample,
+	.desc_size = 1,
+	.buffer_samples = BUFFER_SAMPLES,
+	.buf_size = 4096,
+};
 
 static int unload_module(void)
 {
 	int res;
-
-	if (evs_codec) {
-		evs_codec->samples_count = evs_previous_sample_counter;
-		evs_codec->maximum_ms = evs_previous_maximum_ms;
-		ao2_ref(evs_codec, -1);
-	}
 
 	res = ast_unregister_translator(&evstolin);
 	res |= ast_unregister_translator(&lintoevs);
@@ -787,6 +1207,8 @@ static int unload_module(void)
 	res |= ast_unregister_translator(&lin32toevs);
 	res |= ast_unregister_translator(&evstolin48);
 	res |= ast_unregister_translator(&lin48toevs);
+	res |= ast_unregister_translator(&evstoamrwb);
+	res |= ast_unregister_translator(&amrwbtoevs);
 
 	return res;
 }
@@ -795,25 +1217,7 @@ static int load_module(void)
 {
 	int res;
 
-	evs_codec = ast_codec_get("evs", AST_MEDIA_TYPE_AUDIO, 16000);
-	if (NULL == evs_codec) {
-		ast_log(LOG_ERROR, "Please, apply the file 'codec_evs.patch'!\n");
-		return AST_MODULE_LOAD_DECLINE;
-	}
-	evs_previous_sample_counter = evs_codec->samples_count;
-	evs_codec->samples_count = evs_sample_counter;
-	evs_previous_maximum_ms = evs_codec->maximum_ms;
-	evs_codec->maximum_ms = 20; /* ToDo: several frames per RTP payload */
-	/* A smoothable codec allows Asterisk to put several frame blocks
-	 * into one RTP packet, for example when the negotiated paketization
-	 * time (ptime) is 60ms. Frames of codecs like 3GPP EVS cannot be put
-	 * like this into a RTP packet, because each frame block might have a
-	 * different length. Therefore, 3GPP EVS works with a Table of Contents.
-	 * Or stated differently: Smoothable works only with codecs which have
-	 * known fixed size, the same for each frame block. Commented because it
-	 * is set already, being non-smoothable is the default. */
-	/* evs_codec->smooth = 0; */
-
+	/* 2026-11-29: the sample counting (several frames per payload) is in main/codec_builtin.c now */
 	res = ast_register_translator(&evstolin);
 	res |= ast_register_translator(&lintoevs);
 	res |= ast_register_translator(&evstolin16);
@@ -822,6 +1226,8 @@ static int load_module(void)
 	res |= ast_register_translator(&lin32toevs);
 	res |= ast_register_translator(&evstolin48);
 	res |= ast_register_translator(&lin48toevs);
+	res |= ast_register_translator(&evstoamrwb);
+	res |= ast_register_translator(&amrwbtoevs);
 
 	if (res) {
 		unload_module();

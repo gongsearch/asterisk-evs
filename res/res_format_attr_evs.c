@@ -712,14 +712,10 @@ static enum ast_format_cmp_res evs_cmp(const struct ast_format *format1, const s
 		attr2 = &default_evs_attr;
 	}
 
-	if ((1 < attr1->ch_recv || 1 < attr2->ch_recv) && (attr1->ch_recv != attr2->ch_recv)) {
-		return AST_FORMAT_CMP_NOT_EQUAL;
-	}
-
-	if ((1 < attr1->ch_send || 1 < attr2->ch_send) && (attr1->ch_send != attr2->ch_send)) {
-		return AST_FORMAT_CMP_NOT_EQUAL;
-	}
-
+	/* 2026-11-29: multi-channel payloads (A.2.5) are converted to/from mono per call leg by
+	 * res_rtp_asterisk, so inside Asterisk all EVS formats are the same */
+	(void) attr1;
+	(void) attr2;
 	return AST_FORMAT_CMP_EQUAL;
 }
 
@@ -824,16 +820,10 @@ static struct ast_format *evs_getjoint(const struct ast_format *format1, const s
 	}
 	attr_res->cmr_included = MAX(attr1->cmr_included, attr2->cmr_included);
 
-	if ((1 < attr1->ch_recv || 1 < attr2->ch_recv) && (attr1->ch_recv != attr2->ch_recv)) {
-		return NULL;
-	} else {
-		attr_res->ch_recv = MAX(attr1->ch_recv, attr2->ch_recv);
-	}
-	if ((1 < attr1->ch_send || 1 < attr2->ch_send) && (attr1->ch_send != attr2->ch_send)) {
-		return NULL;
-	} else {
-		attr_res->ch_send = MAX(attr1->ch_send, attr2->ch_send);
-	}
+	/* 2026-11-29: accept the peer's channel counts (res_rtp_asterisk keeps channel 1 on receive
+	 * and adds NO_DATA frames for the other channels on send), the answer echoes them */
+	attr_res->ch_recv = MAX(attr1->ch_recv, attr2->ch_recv);
+	attr_res->ch_send = MAX(attr1->ch_send, attr2->ch_send);
 
 	attr_res->ch_aw_send = MIN(attr1->ch_aw_send, attr2->ch_aw_send);
 	attr_res->ch_aw_recv = MAX(attr1->ch_aw_recv, attr2->ch_aw_recv);
