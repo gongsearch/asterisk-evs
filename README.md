@@ -33,7 +33,8 @@ It applies to plain Asterisk 24 on its own. Together with [asterisk-amr](https:/
 * The decoder follows the receiver of the reference implementation (`lib_dec/EvsRXlib.c`): frames as on the wire
   (`VOIP_RTPDUMP`), native concealment and comfort noise.
 * All TS 26.445 SDP parameters are negotiated (`br`, `bw`, `ch-aw-recv`, `cmr`, `dtx`, `hf-only`, `max-red`,
-  `mode-set`, `evs-mode-switch`, channels …); a CMR from the peer is applied by the encoder.
+  `mode-set`, `evs-mode-switch`, channels …); a CMR from the peer is applied by the encoder. Without `br` in the
+  peer's SDP the encoder starts with 24.4 kbit/s (as VoLTE networks do), not with the highest rate of the bandwidth.
 
 **RTP payload format (TS 26.445 Annex A)**
 * **Canonical form inside Asterisk:** `res_rtp_asterisk` converts every received payload into Header-Full and back into
@@ -158,8 +159,6 @@ With `autoload=no` in `modules.conf`, load `res_format_attr_evs.so` and `codec_e
   Its adaptive mode interpolated more frames than were lost in our tests; use the fixed mode.
 * Asterisk is mono: channels 2..N of a multi-channel session are discarded; Asterisk itself never interleaves frames of
   several channels.
-* Without `br` in the peer's SDP the encoder starts with the highest bit-rate the bandwidth allows (e.g. 128 kbit/s for
-  WB); VoLTE networks usually negotiate `br` (13.2/24.4).
 
 ## Background (from the original README)
 

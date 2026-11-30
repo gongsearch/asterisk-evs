@@ -230,6 +230,12 @@ static int lintoevs_new(struct ast_trans_pvt *pvt)
 		floor(log10(attr->br_send) / log10(2)) - 1 : PRIMARY_16400;
 	int bit_rate_amr;
 
+	/* 2026-11-30: no br in the peer's SDP (all bit-rates allowed): start with 24.4 kbit/s, as VoLTE
+	 * networks do, not with the highest rate of the bandwidth (128 kbit/s); a CMR can still ask for more */
+	if (attr && (attr->br_send & 0x1ffe) == 0x1ffe && !(attr->br_send & 0x0001)) {
+		bit_rate_evs = MIN(bit_rate_evs, PRIMARY_24400);
+	}
+
 	apvt->encoder = ast_malloc(sizeof(*apvt->encoder));
 	if (NULL == apvt->encoder) {
 		ast_log(LOG_ERROR, "Error creating the 3GPP EVS encoder\n");
