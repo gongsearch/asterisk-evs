@@ -97,7 +97,8 @@ and run the transcoding module. Pass-through (format module only) does not need 
 
 Asterisk 24.0.0, plain or with asterisk-amr; the two patch sets can be applied in either order (one hunk of
 `codec_evs.patch` applies with fuzz 1 after asterisk-amr). With asterisk-amr (its `include/asterisk/amr.h`,
-`codecs/ex_amr.h` and the VisualOn AMR-WB encoder found by `configure`), `codec_evs` also has the EVS AMR-WB IO <->
+`codecs/ex_amr.h` and the VisualOn AMR-WB encoder found by `configure` – recommended from git with the overflow fix, see
+asterisk-amr's README), `codec_evs` also has the EVS AMR-WB IO <->
 AMR-WB translators.
 
 	cd /usr/src/asterisk-24.0.0
