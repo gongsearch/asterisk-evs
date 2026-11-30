@@ -1,16 +1,84 @@
-# 3GPP EVS for Asterisk
+# 3GPP EVS for Asterisk 24
 
-> **This is a fork of [traud/asterisk-evs](https://github.com/traud/asterisk-evs), ported to Asterisk 24
-> and the 3GPP reference implementation TS 26.443 v19.0.0 (codec version 16.3.0), and extended** (branch `asterisk-24`): Compact and
-> Header-Full format, several frames per packet, packet loss concealment, channel-aware mode, DTX,
-> multi-channel sessions, and EVS AMR-WB IO <-> AMR-WB without transcoding.
-> It applies to plain Asterisk 24 on its own; together with [asterisk-amr](https://github.com/gongsearch/asterisk-amr)
-> (branch `asterisk-24`, in either order) it also gets the EVS AMR-WB IO <-> AMR-WB translators.
-> Tested with Asterisk 24.0.0 only, including calls through a German VoLTE network (o2).
+**Transcoding and pass-through of 3GPP Enhanced Voice Services (EVS, "HD Voice+", the VoLTE codec) for Asterisk
+24 – the complete RTP payload format of TS 26.445 Annex A, loss concealment, channel-aware mode with automatic
+adaptation, and EVS AMR-WB IO <-> AMR-WB without transcoding.**
 
-This is an implementation of 3GPP TS 26.445 [Annex A](http://webapp.etsi.org/key/key.asp?GSMSpecPart1=26&GSMSpecPart2=445). Sometimes, 3GPP Enhanced Voice Services (EVS) are called [Full-HD Voice](http://www.iis.fraunhofer.de/en/ff/amm/prod/kommunikation/komm/evs.html). Qualcomm calls it Ultra HD Voice. Research papers comparing EVS with other audio codecs were published at [ICASSP 2015](http://dx.doi.org/10.1109/ICASSP.2015.7178954). Further [examples…](http://www.full-hd-voice.com/en/convince-yourself.html)
+> This repository (branch `asterisk-24`) is based on the work of **Alexander Traud**,
+> [traud/asterisk-evs](https://github.com/traud/asterisk-evs) – ported to Asterisk 24 and the 3GPP reference
+> implementation TS 26.443 v19.0.0 (codec version 16.3.0), and extended. Like the original it is released into
+> the **public domain** ([Unlicense](LICENSE)); the EVS codec itself is **not** part of it (see
+> [Legal note](#legal-note)). Tested with Asterisk 24.0.0 (Debian 13, x86_64), including calls through a German
+> VoLTE network (o2).
 
-To add a codec for SIP/SDP (m=, rtmap, and ftmp), you create a format module in Asterisk: `codec_evs.patch` (for m= and rtmap) and `res/res_format_attr_evs.c` (for fmtp). However, this requires both call legs to support EVS (pass-through only). If one leg does not support EVS, the call has no audio. Or, if you use the pre-recorded voice and music files of Asterisk, these files cannot be heard, because they are not in EVS but in slin. Therefore, this repository adds not just a format module for the audio-codec EVS but a transcoding module as well: `build_evs.patch` and `codecs/codec_evs.c`.
+## What this repository contains
+
+| File | Purpose |
+|---|---|
+| `codec_evs.patch` | Asterisk core: the format `evs`, sample counting, the RTP payload conversion in `res_rtp_asterisk` (canonical form, Compact/Header-Full, redundancy, several frames per packet) |
+| `build_evs.patch` | `configure`/menuselect checks for the 3GPP reference implementation |
+| `codecs/codec_evs.c` | the transcoding module (EVS <-> signed linear 8–48 kHz, EVS AMR-WB IO <-> AMR-WB) |
+| `res/res_format_attr_evs.c` | the SDP parameters (`fmtp`) and their negotiation |
+| `include/asterisk/evs.h` | one RTP payload parser/packer for Compact and Header-Full |
+| `tests/` | unit tests against the reference depacker and live tests against a running Asterisk |
+
+It applies to plain Asterisk 24 on its own. Together with [asterisk-amr](https://github.com/gongsearch/asterisk-amr)
+(branch `asterisk-24`, applied before or after) it also gets the EVS AMR-WB IO <-> AMR-WB translators.
+
+## Features
+
+**Codec and SDP**
+* EVS Primary (5.9–128 kbit/s, narrowband to fullband) and EVS AMR-WB IO, pass-through and transcoding with the
+  floating-point 3GPP reference implementation (TS 26.443).
+* The decoder follows the receiver of the reference implementation (`lib_dec/EvsRXlib.c`): frames as on the wire
+  (`VOIP_RTPDUMP`), native concealment and comfort noise.
+* All TS 26.445 SDP parameters are negotiated (`br`, `bw`, `ch-aw-recv`, `cmr`, `dtx`, `hf-only`, `max-red`,
+  `mode-set`, `evs-mode-switch`, channels …); a CMR from the peer is applied by the encoder.
+
+**RTP payload format (TS 26.445 Annex A)**
+* **Canonical form inside Asterisk:** `res_rtp_asterisk` converts every received payload into Header-Full and back into
+  the format of each call leg: Compact or Header-Full (`hf-only`), size collision padding (A.2.2.1.4.2, incl. the 56-bit
+  AMR-WB IO SID case), Compact AMR-WB IO with 3-bit CMR and the d(1)..d(K-1), d(0) bit order. Pass-through between legs
+  with different formats works without transcoding.
+* Several frames per packet (received and – when the leg's framing is 40 ms or more, `a=ptime` with pjsip's
+  `use_ptime=yes` – sent), malformed payloads treated as lost, sample counting of all frames.
+* Multi-channel sessions (A.2.5): channel 1 of a received multi-channel payload is used (Asterisk is mono); for a peer
+  that wants several channels, NO_DATA frames are sent for channels 2..N.
+
+**Packet loss**
+* Loss detection from the RTP sequence number and timestamp, concealment by the EVS decoder itself; interpolated frames of
+  Asterisk's jitter buffer (`JITTERBUFFER()`) are decoded the same way, which also gives comfort noise in DTX pauses.
+* **Channel-aware mode (partial redundancy):** the encoder sends partial copies when the peer asks for them
+  (`ch-aw-recv=2/3/5/7`, or a CA CMR); the decoder decodes with a look-ahead of the partial copy offset, so a lost
+  frame is decoded from its copy, like the jitter buffer of the reference implementation.
+* **Automatic adaptation** (every 2 s, 10 s windows, 5 % on / 2 % off):
+  * the peer reports loss in its RTCP receiver reports → our encoder switches to channel-aware mode (13.2 kbit/s,
+    offset 3, HI), unless the peer said `ch-aw-recv=-1`;
+  * we see loss of the peer's stream → our CMR asks the peer for channel-aware mode (Header-Full packet), and for its
+    former mode once the loss is gone – unless the peer takes no CMR (`cmr=-1`) or we said `ch-aw-recv=-1`.
+* **Redundancy:** while the peer reports 10 % loss or more (after channel-aware mode, which protects at the same
+  bit-rate) the frame before each packet is sent once more, unless `max-red` is below 20 ms. Received copies of frames
+  already delivered are removed before a jitter buffer, so it sees ordinary 20 ms packets.
+
+**Interworking**
+* **EVS AMR-WB IO <-> AMR-WB (A.2.4) without transcoding:** two translators repack the bit-identical frames and ask the
+  EVS side for AMR-WB IO mode in the CMR byte; EVS Primary frames that arrive before the switch are decoded and encoded
+  with AMR-WB. Only built together with asterisk-amr.
+* Interoperability: calls to a mobile phone through o2's VoLTE network ran end to end in EVS without transcoding
+  (Compact and Header-Full, 24.4 kbit/s, SID/DTX from the network).
+
+**Fixes of the original code:** a CMR from the peer was never applied (H bit); decoder output buffer overflow for
+32/48 kHz; the encoder never sent channel-aware frames; multi-channel offers were refused.
+
+### Related repositories
+
+* [asterisk-amr](https://github.com/gongsearch/asterisk-amr) (branch `asterisk-24`): AMR and AMR-WB.
+* [asterisk-opus](https://github.com/gongsearch/asterisk-opus) (branch `asterisk-24`): open-source Opus transcoding with
+  libopus 1.6.
+* [asterisk-codec-align](https://github.com/gongsearch/asterisk-codec-align): re-INVITEs bridged call legs to a common
+  codec (e.g. a VoLTE leg from EVS to G.722), so Asterisk does not transcode; sets the jitter buffer for comfort noise
+  when transcoding stays.
+* [asterisk-plc](https://github.com/gongsearch/asterisk-plc): packet loss concealment for G.711 and G.722.
 
 ## Legal note
 
@@ -20,13 +88,12 @@ ETSI/3GPP yourself; it is copyrighted by its authors and not covered by an open-
 EVS is subject to patents (licensing pool). Check whether your use is permitted before you build
 and run the transcoding module. Pass-through (format module only) does not need the reference code.
 
-## Installing the patch
+## Installing
 
-Asterisk 24.0.0, plain or with [asterisk-amr](https://github.com/gongsearch/asterisk-amr) (branch
-`asterisk-24`); the two patch sets touch different lines and can be applied in either order (tested:
-both orders give identical sources, no fuzz). With asterisk-amr (its `include/asterisk/amr.h`,
-`codecs/ex_amr.h` and the VisualOn AMR-WB encoder found by `configure`), `codec_evs` also has the
-EVS AMR-WB IO <-> AMR-WB translators; without it, it has the EVS <-> slin translators only.
+Asterisk 24.0.0, plain or with asterisk-amr; the two patch sets can be applied in either order (one hunk of
+`codec_evs.patch` applies with fuzz 1 after asterisk-amr). With asterisk-amr (its `include/asterisk/amr.h`,
+`codecs/ex_amr.h` and the VisualOn AMR-WB encoder found by `configure`), `codec_evs` also has the EVS AMR-WB IO <->
+AMR-WB translators.
 
 	cd /usr/src/asterisk-24.0.0
 	git clone --branch asterisk-24 https://github.com/gongsearch/asterisk-evs.git
@@ -34,10 +101,10 @@ EVS AMR-WB IO <-> AMR-WB translators; without it, it has the EVS <-> slin transl
 	patch -p0 <./asterisk-evs/codec_evs.patch
 	patch -p0 <./asterisk-evs/build_evs.patch
 
-Reference implementation (floating point, TS 26.443 **v19.0.0**, the newest package as of
-2026-11). Its source archive (`26443-i00-ANSI-C_source_code.zip`, Nov 2021) is the codec version
-**16.3.0**: 3GPP has not changed the C code since then, so the packages 16.3.0 to 19.0.0 build the
-same codec. The fixed-point TS 26.442 has a different API and is not supported:
+Reference implementation (floating point, TS 26.443 **v19.0.0**, the newest package as of 2026-11). Its source archive
+(`26443-i00-ANSI-C_source_code.zip`, Nov 2021) is the codec version **16.3.0**: 3GPP has not changed the C code since
+then, so the packages 16.3.0 to 19.0.0 build the same codec. The fixed-point TS 26.442 has a different API and is not
+supported:
 
 	wget https://www.3gpp.org/ftp/Specs/archive/26_series/26.443/26443-j00.zip
 	unzip -qq 26443-j00.zip && unzip -qq 26443-*-ANSI-C_source_code.zip
@@ -58,83 +125,65 @@ Then, in the Asterisk source tree:
 	./configure
 	make && sudo make install
 
-With `autoload=no` in `modules.conf`, load `res_format_attr_evs.so` and `codec_evs.so` (and the AMR
-modules), and allow `evs` on the endpoints, e.g. `allow = g722,evs,amrwb,alaw,ulaw` on a VoLTE trunk.
+With `autoload=no` in `modules.conf`, load `res_format_attr_evs.so` and `codec_evs.so` (and the AMR modules), and allow
+`evs` on the endpoints, e.g. `allow = g722,evs,amrwb,alaw,ulaw` on a VoLTE trunk.
 
-## Changes in this fork
+## Tests
 
-* **Asterisk 24 and RI 16.3.0.** The decoder follows the receiver of the reference implementation
-  (`lib_dec/EvsRXlib.c`): `read_indices_from_djb()` of 16.3 parses frames as on the wire
-  (`VOIP_RTPDUMP`), decoder initialised with the first received frame, native concealment and
-  comfort noise.
-* **Canonical form inside Asterisk.** `res_rtp_asterisk` converts every received EVS payload into
-  Header-Full without collision padding and back into the format of each call leg: Compact or
-  Header-Full (`hf-only`), size collision padding (A.2.2.1.4.2, incl. the 56-bit AMR-WB IO SID case),
-  Compact AMR-WB IO with 3-bit CMR and the d(1)..d(K-1), d(0) bit order. The native RTP bridge
-  forwards packets unchanged only between legs with the same format.
-* **Several frames per packet**, redundancy (frames already played are skipped), malformed payloads
-  (treated as lost), sample counting of all frames (`main/codec_builtin.c`).
-* **Packet loss:** gaps in the RTP sequence numbers are concealed by the EVS decoder itself.
-  Interpolated frames of Asterisk's jitter buffer (`JITTERBUFFER()`) are decoded the same way, which also
-  gives comfort noise during DTX pauses.
-* **Channel-aware mode (partial redundancy):** the encoder sends partial copies when the peer asks
-  for them (`ch-aw-recv=2/3/5/7`, or a CA CMR); the decoder detects them and decodes with a look-ahead
-  of the partial copy offset, so a lost frame is decoded from its copy (`FRAMEMODE_FUTURE`), like the
-  jitter buffer of the reference implementation.
-* **Multi-channel sessions (A.2.5):** channel 1 of a received multi-channel payload is used (Asterisk is
-  mono); for a peer that wants several channels, NO_DATA frames are sent for channels 2..N.
-* **EVS AMR-WB IO <-> AMR-WB (A.2.4)** without transcoding: two translators repack the bit-identical
-  frames and ask the EVS side for AMR-WB IO mode in the CMR byte; EVS Primary frames that arrive before
-  the switch are decoded and encoded with AMR-WB (VisualOn encoder, as in asterisk-amr). Only built
-  together with asterisk-amr.
-* **Fixes in the original code:** a CMR from the peer was never applied (H bit); decoder output buffer
-  overflow for 32/48 kHz; the encoder never sent channel-aware frames (minimum with the own receive
-  preference, and the start mode was reset to a plain bit-rate); multi-channel offers were refused.
+`tests/` contains the tests used for this branch (the live tests use `sip_amr_test.py` and `uas.py` from asterisk-amr's
+`tests/`):
 
-## Testing
-
-`tests/` contains the tests used for this branch (the live tests use `sip_amr_test.py` and `uas.py`
-from asterisk-amr's `tests/`):
-
-* `test_evs.c` – unit tests of `include/asterisk/evs.h` against the official depacker of the reference
-  implementation (`evsPayload_unpackFrame`): every frame type of EVS Primary and AMR-WB IO, CMR variants,
-  Compact/Header-Full rules, collision padding, `hf-only`, multi-frame incl. NO_DATA/SPEECH_LOST,
-  truncation (1.2 million checks; build with `-fsanitize=address,undefined`).
-* `check_evs.c`, `repack_evs.c` – check payloads sent by Asterisk (format, frame types, partial copies,
-  decoded level) and repack frames into other formats, loss and channel counts for the decoder tests.
+* `test_evs.c` – unit tests of `include/asterisk/evs.h` against the official depacker of the reference implementation
+  (`evsPayload_unpackFrame`): every frame type of EVS Primary and AMR-WB IO, CMR variants, Compact/Header-Full rules,
+  collision padding, `hf-only`, multi-frame incl. NO_DATA/SPEECH_LOST, truncation (1.2 million checks; build with
+  `-fsanitize=address,undefined`).
+* `check_evs.c`, `repack_evs.c` – check payloads sent by Asterisk (format, frame types, partial copies, decoded level) and
+  repack frames into other formats, loss and channel counts for the decoder tests.
 * `mk_rtpdump.py` – the same packets with the same loss for the reference decoder
   (`EVS_dec -VOIP_hf_only=0 16 in.rtpdump out.pcm`) as ground truth.
 * `passthrough_evs.sh` – pass-through between call legs with different formats.
-* `evs_items_test.sh` – channel-aware mode, jitter buffer (native PLC), EVS <-> AMR-WB and multi-channel against a running Asterisk.
+* `evs_items_test.sh` – channel-aware mode, jitter buffer (native PLC), EVS <-> AMR-WB and multi-channel against a running
+  Asterisk.
 * `bw_evs.c` – coded audio bandwidth (NB/WB/SWB/FB, from the decoder) and energy per band of recorded EVS payloads.
-* `isolated_load_evs.sh` – load a changed `codec_evs.so` in a throw-away Asterisk instance first (a hang there would hang the live one).
-
-Interoperability: calls to a mobile phone through a German VoLTE network (o2) ran end to end in EVS
-without transcoding (Compact and Header-Full, 24.4 kbit/s, SID/DTX from the network).
+* `isolated_load_evs.sh` – load a changed `codec_evs.so` in a throw-away Asterisk instance first (a hang there would hang
+  the live one).
 
 ## What is still missing
 
-* Channel-aware mode was verified against the reference decoder with a test tone only; with a pure
-  tone, partial copies give a worse result than plain concealment in both implementations. A speech
-  quality measurement (PESQ/POLQA) was not done.
-* Comfort noise in DTX pauses needs Asterisk's jitter buffer on the channel (`func_jitterbuffer`),
-  otherwise the pauses are silent. Its adaptive mode interpolated more frames than were lost in our tests.
-* Asterisk is mono: channels 2..N of a multi-channel session are discarded.
-* Asterisk itself never interleaves frames of several channels or sends redundancy; the encoder sends
-  one frame per packet.
+* Channel-aware mode was verified against the reference decoder with a test tone only; with a pure tone, partial copies
+  give a worse result than plain concealment in both implementations. A speech quality measurement (PESQ/POLQA) was not
+  done.
+* Comfort noise in DTX pauses needs Asterisk's jitter buffer on the channel (`func_jitterbuffer`), otherwise the pauses
+  are silent ([asterisk-codec-align](https://github.com/gongsearch/asterisk-codec-align) sets one when transcoding stays).
+  Its adaptive mode interpolated more frames than were lost in our tests; use the fixed mode.
+* Asterisk is mono: channels 2..N of a multi-channel session are discarded; Asterisk itself never interleaves frames of
+  several channels.
+* Without `br` in the peer's SDP the encoder starts with the highest bit-rate the bandwidth allows (e.g. 128 kbit/s for
+  WB); VoLTE networks usually negotiate `br` (13.2/24.4).
 
-## What was missing in the original (kept for reference)
+## Background (from the original README)
 
-Although this list is rather long, these features are disabled at SDP negotiation via the `force_limitations.patch` and should not create an interoperability issue.
+This is an implementation of 3GPP TS 26.445 [Annex A](http://webapp.etsi.org/key/key.asp?GSMSpecPart1=26&GSMSpecPart2=445).
+Sometimes, 3GPP Enhanced Voice Services (EVS) are called
+[Full-HD Voice](http://www.iis.fraunhofer.de/en/ff/amm/prod/kommunikation/komm/evs.html); Qualcomm calls it Ultra HD Voice.
+Research papers comparing EVS with other audio codecs were published at
+[ICASSP 2015](http://dx.doi.org/10.1109/ICASSP.2015.7178954). Further
+[examples…](http://www.full-hd-voice.com/en/convince-yourself.html)
 
-* Compound payload: Several frames per payload, for example when FEC or a packetization time (ptime) longer than 20 ms are used. This is useful to lower the overall overhead (RTP, UDP, and IP).
-* Packet-Loss Concealment (native PLC), see [ASTERISK-25629…](http://issues.asterisk.org/jira/browse/ASTERISK-25629)
-* Channel Awareness (RTCP interaction), see [ASTERISK-26584…](http://issues.asterisk.org/jira/browse/ASTERISK-26584)
-* Compact Format mode; not sure if that is possible with Asterisk, see `codec_evs.c:evs_sample_counter`
-* AMR-WB IO without transcoding
+A format module alone (m=, rtpmap and fmtp) allows pass-through only: both call legs must support EVS, and the
+pre-recorded voice and music files of Asterisk cannot be heard, because they are not in EVS but in slin. Therefore, this
+repository adds a transcoding module as well.
 
-The transcoding module works for me and contains everything I need. If you cannot code yourself, however, a feature is missing for you, please, [report](https://help.github.com/articles/creating-an-issue/) and send me at least a testing device.
+The original listed as missing – all of which this branch now has: compound payloads (several frames per payload),
+packet-loss concealment ([ASTERISK-25629](http://issues.asterisk.org/jira/browse/ASTERISK-25629)), channel awareness /
+RTCP interaction ([ASTERISK-26584](http://issues.asterisk.org/jira/browse/ASTERISK-26584)), the Compact format, and
+AMR-WB IO without transcoding.
 
-## Thanks go to
+## Credits and license
 
-everyone who made the 3GPP EVS Reference Implementation possible.
+* **Alexander Traud** wrote the original patches and the transcoding module
+  ([traud/asterisk-evs](https://github.com/traud/asterisk-evs)); this repository is based on that work.
+* Everyone who made the 3GPP EVS reference implementation possible.
+
+Released into the public domain like the original, see [LICENSE](LICENSE) (Unlicense). This covers the patches and the
+glue code only, not the 3GPP reference implementation (see [Legal note](#legal-note)).
