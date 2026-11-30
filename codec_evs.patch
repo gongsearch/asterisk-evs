@@ -111,17 +111,20 @@
  #ifdef HAVE_PJPROJECT
  #include "asterisk/res_pjproject.h"
  #include "asterisk/security_events.h"
-@@ -452,6 +453,9 @@
+@@ -452,6 +453,12 @@
  
  	struct timeval dtmfmute;
  	struct ast_smoother *smoother;
 +	unsigned char *evs_rx_buf;   /*!< asterisk-evs: received EVS payload in the canonical form, see evs_rtp_rx() */
++	int evs_have_dedup;          /*!< asterisk-evs 2026-11-30: redundancy, see evs_rtp_rx() */
++	unsigned int evs_dedup_next; /*!< RTP timestamp of the next EVS frame not delivered yet */
++	struct evs_tx *evs_tx;       /*!< asterisk-evs 2026-11-30: sending, see evs_tx_frames() */
 +	unsigned char *evs_tx_buf;   /*!< asterisk-evs: EVS payload in this leg's format, see evs_rtp_tx() */
 +	struct ast_frame evs_tx_frame;
  	unsigned short seqno;		/*!< Sequence number, RFC 3550, page 13. */
  	struct ast_sched_context *sched;
  	struct ast_rtcp *rtcp;
-@@ -4383,6 +4387,151 @@
+@@ -4383,6 +4390,287 @@
   */
  #define SSRC_MAPPING_ELEM_CMP(elem, value) ((elem).instance == (value))
  
@@ -185,21 +188,27 @@
 +	return res;
 +}
 +
-+/* received EVS payload (rtp->f) into the canonical form; returns 1 to deliver nothing */
-+static int evs_rtp_rx(struct ast_rtp_instance *instance, struct ast_rtp *rtp)
++/*
++ * received EVS payload (rtp->f) into the canonical form; returns 1 to deliver nothing.
++ * 2026-11-30: frames already delivered (redundancy) are removed before a jitter buffer, which would see
++ * overlapping packets; *timestamp then refers to the first new frame. A frame of a lost packet arrives
++ * with the next one and is passed on with its own timestamp.
++ */
++static int evs_rtp_rx(struct ast_rtp_instance *instance, struct ast_rtp *rtp, unsigned int *timestamp)
 +{
 +	struct evs_frame fr[EVS_MAX_FRAMES];
 +	unsigned char cmr;
 +	size_t len;
-+	int channels = 1, hf_only, n, i;
++	int channels = 1, hf_only, n, i, skip = 0;
++	const unsigned int fs = 320; /* 20 ms at 16 kHz */
 +
 +	hf_only = evs_leg_hf_only_rx_ch(instance, rtp->f.subclass.format, &channels);
-+	if (hf_only < 0 || (hf_only == 1 && channels == 1)) {
-+		return 0; /* not EVS, or a mono hf-only=1 leg: already canonical */
++	if (hf_only < 0) {
++		return 0; /* not EVS */
 +	}
 +	n = evs_unpack(rtp->f.data.ptr, rtp->f.datalen, hf_only, &cmr, fr, EVS_MAX_FRAMES);
 +	if (n < 0) {
-+		return 1; /* malformed: the decoder sees a gap and conceals it */
++		return hf_only == 1 && channels == 1 ? 0 : 1; /* malformed: the decoder sees a gap and conceals it */
 +	}
 +	if (channels > 1) { /* A.2.5.3: N ToC entries per frame-block; Asterisk is mono: keep channel 1 */
 +		if (n % channels) {
@@ -210,10 +219,25 @@
 +		}
 +		n /= channels;
 +	}
++	if (rtp->evs_have_dedup && (int) (*timestamp - rtp->evs_dedup_next) < 0
++		&& (int) (*timestamp - rtp->evs_dedup_next) > -(int) (64 * fs)) {
++		skip = (int) (rtp->evs_dedup_next - *timestamp) / (int) fs;
++		if (skip >= n) {
++			return 1; /* only copies of frames already delivered */
++		}
++	}
++	if (!rtp->evs_have_dedup || (int) (*timestamp + n * fs - rtp->evs_dedup_next) > 0) {
++		rtp->evs_dedup_next = *timestamp + n * fs;
++		rtp->evs_have_dedup = 1;
++	}
++	if (!skip && hf_only == 1 && channels == 1) {
++		return 0; /* a mono hf-only=1 leg: already canonical */
++	}
 +	if (!rtp->evs_rx_buf && !(rtp->evs_rx_buf = ast_malloc(EVS_BUF))) {
 +		return 1;
 +	}
-+	len = evs_pack(rtp->evs_rx_buf + AST_FRIENDLY_OFFSET, EVS_BUF - AST_FRIENDLY_OFFSET, 1, 1, cmr, fr, n);
++	*timestamp += skip * fs;
++	len = evs_pack(rtp->evs_rx_buf + AST_FRIENDLY_OFFSET, EVS_BUF - AST_FRIENDLY_OFFSET, 1, 1, cmr, fr + skip, n - skip);
 +	if (!len) {
 +		return 1;
 +	}
@@ -224,22 +248,137 @@
 +}
 +
 +/*
++ * 2026-11-30: EVS sending: several frames per packet when the leg's framing (ptime; pjsip: use_ptime=yes)
++ * is 40 ms or more (Header-Full then; a SID/NO_DATA frame sends at once), and redundancy (RFC 4867 4.5
++ * style, A.2.3: the frame before the packet once more, the packet's timestamp one frame earlier) while
++ * the peer reports EVS_RED_ON percent loss in its RTCP receiver reports - later than the channel-aware
++ * mode of codec_evs (5 %), which protects at the same bit-rate - unless the peer's max-red is 0.
++ */
++#define EVS_RED_ON    10.0
++#define EVS_RED_OFF   3.0
++#define EVS_RED_CHECK 250      /* packets between two checks (5 s) */
++#define EVS_TX_MAX_FPP 4
++
++struct evs_tx {
++	struct evs_frame pend[EVS_TX_MAX_FPP];
++	int npend;
++	unsigned int pend_ts;
++	struct evs_frame prev;
++	int have_prev;
++	unsigned int prev_ts;
++	int red;
++	int checks;
++	unsigned int check_count, check_lost;
++};
++
++static int evs_leg_max_red(struct ast_rtp_instance *instance, int code)
++{
++	struct ast_format *format = code < 0 ? NULL
++		: ast_rtp_codecs_get_payload_format(ast_rtp_instance_get_codecs(instance), code);
++	struct evs_attr *attr = format ? ast_format_get_attribute_data(format) : NULL;
++	int res = attr ? attr->max_red : -1;
++
++	ao2_cleanup(format);
++	return res;
++}
++
++/* several frames per packet, redundancy; returns 0 to hold the frame; *back: RTP clock units before lastts */
++static int evs_tx_frames(struct ast_rtp_instance *instance, struct ast_rtp *rtp, int codec,
++	struct evs_frame *fr, int *n, unsigned int *back)
++{
++	struct evs_tx *tx;
++	const unsigned int fs = 320; /* 20 ms at the RTP clock of EVS (16 kHz) */
++	const unsigned int framing = ast_rtp_codecs_get_framing(ast_rtp_instance_get_codecs(instance));
++	const int fpp = framing >= 40 && framing % 20 == 0 ? MIN(framing / 20, EVS_TX_MAX_FPP) : 1;
++	int speech, red, nall;
++
++	if (*n != 1) {
++		return 1;
++	}
++	if (!rtp->evs_tx && !(rtp->evs_tx = ast_calloc(1, sizeof(*rtp->evs_tx)))) {
++		return 1;
++	}
++	tx = rtp->evs_tx;
++	if (++tx->checks >= EVS_RED_CHECK) {
++		const unsigned int lost_total = rtp->rtcp ? rtp->rtcp->reported_lost : 0;
++
++		if (tx->check_count && rtp->txcount > tx->check_count) {
++			const int lost = (int) (lost_total - tx->check_lost);
++			const double pct = lost > 0 ? 100.0 * lost / (rtp->txcount - tx->check_count) : 0.0;
++			const int max_red = evs_leg_max_red(instance, codec);
++
++			if (!tx->red && pct >= EVS_RED_ON && (max_red < 0 || max_red >= 20)) {
++				tx->red = 1;
++				ast_log(LOG_NOTICE, "EVS: peer reports %.1f%% loss -> redundancy on (frame before each packet)\n", pct);
++			} else if (tx->red && pct <= EVS_RED_OFF) {
++				tx->red = 0;
++				ast_log(LOG_NOTICE, "EVS: peer reports %.1f%% loss -> redundancy off\n", pct);
++			}
++		}
++		tx->checks = 0;
++		tx->check_count = rtp->txcount ? rtp->txcount : 1;
++		tx->check_lost = lost_total;
++	}
++	speech = fr[0].amrwb ? fr[0].ft <= 8 : fr[0].ft <= 11;
++	if (fpp > 1) {
++		if (tx->npend && rtp->lastts - tx->pend_ts != tx->npend * fs) {
++			tx->npend = 0; /* not contiguous (a frame was not written): the held frames are lost */
++		}
++		if (!tx->npend) {
++			tx->pend_ts = rtp->lastts;
++		}
++		tx->pend[tx->npend++] = fr[0];
++		if (tx->npend < fpp && speech) {
++			return 0;
++		}
++		memcpy(fr, tx->pend, tx->npend * sizeof(fr[0]));
++		nall = tx->npend;
++		*back = (tx->npend - 1) * fs;
++		tx->npend = 0;
++	} else {
++		nall = 1;
++	}
++	red = tx->red && tx->have_prev && tx->prev_ts == rtp->lastts - *back - fs && nall < EVS_MAX_FRAMES;
++	if (red) {
++		memmove(fr + 1, fr, nall * sizeof(fr[0]));
++		fr[0] = tx->prev;
++		nall++;
++		*back += fs;
++	}
++	tx->prev = fr[nall - 1];
++	tx->have_prev = fr[nall - 1].amrwb ? fr[nall - 1].ft <= 9 : fr[nall - 1].ft <= 12; /* speech or SID */
++	tx->prev_ts = rtp->lastts;
++	*n = nall;
++	return 1;
++}
++
++/*
 + * EVS from the canonical form into Compact / padded Header-Full (A.2.3.1) for this leg; for a
 + * multi-channel session (A.2.5) every frame-block gets NO_DATA frames for channels 2..N.
-+ * *frame is replaced by rtp->evs_tx_frame if converted. Returns 1 to send nothing.
++ * *frame is replaced by rtp->evs_tx_frame if converted. Returns 1 to send nothing (also: frame held for
++ * a packet with several frames). 2026-11-30: called once lastts is known; the packet starts *back RTP
++ * clock units before it.
 + */
-+static int evs_rtp_tx(struct ast_rtp_instance *instance, struct ast_rtp *rtp, struct ast_frame **frame, int codec)
++static int evs_rtp_tx(struct ast_rtp_instance *instance, struct ast_rtp *rtp, struct ast_frame **frame, int codec,
++	unsigned int *back)
 +{
 +	struct evs_frame fr[EVS_MAX_FRAMES], mc[EVS_MAX_FRAMES];
 +	unsigned char cmr;
 +	size_t len;
-+	int channels = 1, hf_only, n, i, k;
++	int channels = 1, hf_only, n, i, k, n0;
 +
 +	hf_only = evs_leg_hf_only_ch(instance, codec, NULL, &channels);
-+	if (hf_only < 0 || (hf_only == 1 && channels == 1)) {
++	if (hf_only < 0) {
 +		return 0;
 +	}
 +	n = evs_unpack((*frame)->data.ptr, (*frame)->datalen, 1, &cmr, fr, EVS_MAX_FRAMES);
++	n0 = n;
++	if (n > 0 && channels == 1 && !evs_tx_frames(instance, rtp, codec, fr, &n, back)) {
++		return 1; /* held */
++	}
++	if (hf_only == 1 && channels == 1 && n == n0) {
++		return 0; /* canonical form = this leg's format */
++	}
 +	if (n > 0 && channels > 1) {
 +		if (n * channels > EVS_MAX_FRAMES) {
 +			n = EVS_MAX_FRAMES / channels;
@@ -273,28 +412,51 @@
  /*! \pre instance is locked */
  static int ast_rtp_destroy(struct ast_rtp_instance *instance)
  {
-@@ -4441,6 +4590,8 @@
+@@ -4441,6 +4729,9 @@
  	}
  
  	AST_VECTOR_FREE(&rtp->transport_wide_cc.packet_statistics);
 +	ast_free(rtp->evs_rx_buf);
++	ast_free(rtp->evs_tx);
 +	ast_free(rtp->evs_tx_buf);
  
  	ao2_cleanup(rtp->lasttxformat);
  	ao2_cleanup(rtp->lastrxformat);
-@@ -5307,6 +5458,11 @@
+@@ -5307,6 +5598,7 @@
  	}
  #endif
  
-+	/* 2026-11-29: EVS from the canonical form into this leg's payload format (asterisk-evs) */
-+	if (evs_rtp_tx(instance, rtp, &frame, codec)) {
-+		return 0;
-+	}
 +
  	if (frame->frametype == AST_FRAME_VOICE) {
  		pred = rtp->lastts + frame->samples;
  
-@@ -7454,6 +7610,17 @@
+@@ -5405,6 +5697,13 @@
+ 		rtp->lastts = frame->ts * rate;
+ 	}
+ 
++	/* 2026-11-29: EVS from the canonical form into this leg's payload format (asterisk-evs);
++	 * 2026-11-30: once lastts is known - several frames per packet (ptime), redundancy */
++	unsigned int evs_back = 0;
++	if (frame->frametype == AST_FRAME_VOICE && evs_rtp_tx(instance, rtp, &frame, codec, &evs_back)) {
++		return 0;
++	}
++
+ 	ast_rtp_instance_get_remote_address(instance, &remote_address);
+ 
+ 	/* If we know the remote address construct a packet and send it out */
+@@ -5449,6 +5748,11 @@
+ 			put_unaligned_time24(rtpheader + 17, now_msw, now_lsw);
+ 		}
+ 
++		/* asterisk-evs 2026-11-30: a packet with several frames or redundancy starts earlier */
++		if (evs_back) {
++			put_unaligned_uint32(rtpheader + 4, htonl(rtp->lastts - evs_back));
++		}
++
+ 		/* If retransmissions are enabled, we need to store this packet for future use */
+ 		if (rtp->send_buffer) {
+ 			struct ast_rtp_rtcp_nack_payload *payload;
+@@ -7454,6 +7758,17 @@
  		return -1;
  	}
  
@@ -312,12 +474,12 @@
  	/* If the payload coming in is not one of the negotiated ones then send it to the core, this will cause formats to change and the bridge to break */
  	if (ast_rtp_codecs_find_payload_code(ast_rtp_instance_get_codecs(instance1), bridged_payload) == -1) {
  		ast_debug_rtp(1, "(%p, %p) RTP unsupported payload type received\n", instance, instance1);
-@@ -8203,6 +8370,11 @@
+@@ -8203,6 +8518,11 @@
  	rtp->f.seqno = seqno;
  	rtp->f.stream_num = rtp->stream_num;
  
 +	/* 2026-11-29: EVS into the canonical Header-Full form (asterisk-evs) */
-+	if (evs_rtp_rx(instance, rtp)) {
++	if (evs_rtp_rx(instance, rtp, &timestamp)) {
 +		return AST_LIST_FIRST(&frames) ? AST_LIST_FIRST(&frames) : &ast_null_frame;
 +	}
 +

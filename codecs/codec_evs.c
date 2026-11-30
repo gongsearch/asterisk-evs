@@ -14,6 +14,10 @@
 #include "asterisk/logger.h"            /* for ast_log, ast_debug, etc */
 #include "asterisk/module.h"
 #include "asterisk/translate.h"         /* for ast_trans_pvt, etc */
+#include "asterisk/channel.h"           /* for ast_channel_writetrans, iterators */
+#include "asterisk/lock.h"              /* for ast_mutex_t, ast_cond_t */
+#include "asterisk/rtp_engine.h"        /* for ast_rtp_instance_get_stats */
+#include "asterisk/utils.h"             /* for ast_pthread_create_background */
 
 #include "asterisk/evs.h"               /* for evs_attr */
 
@@ -73,8 +77,18 @@ struct evs_coder_pvt {
 	unsigned char rf_present[EVS_RF_SLOTS];
 	long rf_slot_ts[EVS_RF_SLOTS];
 	struct evs_frame rf_slot[EVS_RF_SLOTS];
+	/* 2026-11-30: loss adaptation (tuner thread, under the channel lock) */
+	int auto_ca;                /* encoder: channel-aware mode on, because the peer reports loss (RTCP) */
+	unsigned char cmr_req;      /* encoder: CMR byte content (T+D bits) we send, EVS_CMR_NONE = none */
+	int cmr_ca;                 /* encoder: our CMR asks the peer for channel-aware mode (we see loss) */
+	int cmr_release;            /* encoder: packets that still carry the request back to rx_mode */
+	unsigned char rx_mode;      /* decoder: T+D code of the last received non-CA EVS Primary frame */
+	int have_stats;
+	unsigned int tx_count, tx_ploss, rx_count, rx_ploss;
+	double tx_loss, rx_loss;    /* percent, smoothed */
 };
 
+static int tune_encoders; /* encoders in use (only then the thread looks at the channels) */
 static Word16 rate2AMRWB_IOmode(Word32 rate);
 static Word16 rate2EVSmode(Word32 rate);
 static short select_mode(short Opt_AMR_WB, short Opt_RF_ON, long total_brate);
@@ -228,6 +242,7 @@ static int lintoevs_new(struct ast_trans_pvt *pvt)
 		bit_rate_amr = AMRWB_IO_2385;
 	}
 
+	apvt->cmr_req = EVS_CMR_NONE;
 	apvt->encoder->ind_list = apvt->ind_list;
 	apvt->encoder->input_Fs = sample_rate;
 	/* Value range:  0..2, see res/res_format_attr_evs.c */
@@ -299,6 +314,7 @@ static int lintoevs_new(struct ast_trans_pvt *pvt)
 		}
 	}
 
+	ast_atomic_fetchadd_int(&tune_encoders, +1);
 	ast_debug(3, "Created encoder (3GPP EVS) with sample rate %d\n", sample_rate);
 	return 0;
 }
@@ -326,6 +342,7 @@ static int evstolin_new(struct ast_trans_pvt *pvt)
 	apvt->last_nframes = 1;
 	apvt->have_ts = 0;
 	apvt->bad_packets = 0;
+	apvt->rx_mode = 0xff; /* not known yet */
 
 	ast_debug(3, "Created decoder (3GPP EVS) with sample rate %d\n", sample_rate);
 	return 0;
@@ -358,13 +375,16 @@ static struct ast_frame *lintoevs_frameout(struct ast_trans_pvt *pvt)
 	const int mode = attr ? attr->mode_current :
 		((0x20 >> apvt->encoder->Opt_AMR_WB) + PRIMARY_16400); /* 0x20 is WB */
 	const int cmr = attr ? attr->cmr : 0;
-	const int bandwidth = (mode & 0x70);
-	unsigned int bit_rate = (mode & 0x0f);
+	/* 2026-11-30: channel-aware mode while the peer reports loss (offset 3, HI), from WB/SWB/FB */
+	const int mode_eff = apvt->auto_ca && (mode & 0x70) >= 0x20 && (mode & 0x70) <= 0x40
+		? ((mode & 0x70) >= 0x30 ? 0x60 : 0x50) | 0x05 : mode;
+	const int bandwidth = (mode_eff & 0x70);
+	unsigned int bit_rate = (mode_eff & 0x0f);
 
 	if (0x10 == bandwidth) {
 		apvt->encoder->Opt_AMR_WB = 1;
 		apvt->encoder->total_brate = AMRWB_IOmode2rate[bit_rate];
-	} else if (mode <= 0x7f) { /* 0xff = NO_REQ */
+	} else if (mode_eff <= 0x7f) { /* 0xff = NO_REQ */
 		apvt->encoder->Opt_AMR_WB = 0;
 		apvt->encoder->total_brate = PRIMARYmode2rate[bit_rate];
 		apvt->encoder->Opt_SC_VBR = 0;
@@ -424,8 +444,16 @@ static struct ast_frame *lintoevs_frameout(struct ast_trans_pvt *pvt)
 			continue;
 		}
 
-		/* Change Mode Request (CMR) */
-		if (apvt->encoder->Opt_AMR_WB || 1 == cmr) {
+		/* Change Mode Request (CMR); 2026-11-30: our request to the peer (channel-aware mode while
+		 * we see loss, then back) - needs Header-Full, which res_rtp_asterisk keeps for a CMR */
+		if (apvt->cmr_req != EVS_CMR_NONE && !apvt->encoder->Opt_AMR_WB && cmr >= 0) {
+			out[0] = 0x80 | apvt->cmr_req;
+			datalen = datalen + 1;
+			out++;
+			if (apvt->cmr_release && --apvt->cmr_release == 0) {
+				apvt->cmr_req = EVS_CMR_NONE; /* the peer had time to switch back */
+			}
+		} else if (apvt->encoder->Opt_AMR_WB || 1 == cmr) {
 			out[0] = 0x7f; /* NO_REQ = no change in mode requested */
 			out[0] = out[0] | 0x80; /* Header Type identification bit */
 			datalen = datalen + 1;
@@ -765,6 +793,12 @@ static int evstolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	}
 	if (n > 0) {
 		apvt->last_nframes = n;
+		/* 2026-11-30: the mode the peer sends (T+D code), to ask for it again after channel-aware mode */
+		if (!fr[n - 1].amrwb && fr[n - 1].bits && !rf_offset(&fr[n - 1]) && fr[n - 1].ft <= 11) {
+			static const unsigned char bw_code[4] = { 0x00, 0x20, 0x30, 0x40 };
+
+			apvt->rx_mode = bw_code[apvt->decoder->bwidth & 3] | fr[n - 1].ft;
+		}
 	}
 
 	return 0;
@@ -780,6 +814,8 @@ static void lintoevs_destroy(struct ast_trans_pvt *pvt)
 
 	destroy_encoder(apvt->encoder);
 	ast_free(apvt->encoder);
+	apvt->encoder = NULL;
+	ast_atomic_fetchadd_int(&tune_encoders, -1);
 
 	ast_debug(3, "Destroyed encoder (3GPP EVS)\n");
 }
@@ -1204,6 +1240,158 @@ static struct ast_translator amrwbtoevs = {
 };
 #endif /* EVS_WITH_AMRWB */
 
+/*
+ * 2026-11-30: loss adaptation. Every 2 s, for each channel with our EVS encoder in its write path:
+ * - the peer reports loss of our stream via RTCP (txploss/txcount, 10 s windows): our encoder switches
+ *   to channel-aware mode (partial redundancy, 13.2 kbit/s, offset 3, HI) from EVS_CA_ON percent on,
+ *   back from EVS_CA_OFF on - unless the peer said ch-aw-recv=-1;
+ * - we see loss of the peer's stream (rxploss/rxcount): our CMR asks the peer for channel-aware mode
+ *   (TS 26.114 adaptation; Header-Full packets), and for the mode it sent before when the loss is
+ *   gone - unless the peer does not take CMR (cmr=-1) or we said ch-aw-recv=-1.
+ * Under the channel lock, like ast_write()/ast_read() which run the translators.
+ */
+#define EVS_TUNE_MS     2000
+#define EVS_TUNE_WINDOW 5      /* polls per window (10 s): RTCP reports arrive every ~5 s */
+#define EVS_CA_ON       5.0    /* percent loss */
+#define EVS_CA_OFF      2.0
+#define EVS_CMR_RELEASE 100    /* packets that carry the request back to the old mode */
+
+static pthread_t tune_thread_id = AST_PTHREADT_NULL;
+AST_MUTEX_DEFINE_STATIC(tune_lock);
+static ast_cond_t tune_cond;
+static int tune_stop;
+
+static double loss_window(unsigned int count, unsigned int last_count, unsigned int lost, unsigned int last_lost)
+{
+	const unsigned int n = count - last_count;
+	const int l = (int) (lost - last_lost);
+
+	return n && l > 0 ? 100.0 * l / (n + l) : 0.0;
+}
+
+static void evs_tune_channel(struct ast_channel *chan)
+{
+	struct ast_trans_pvt *p, *enc_pvt = NULL;
+	struct evs_coder_pvt *enc = NULL, *dec = NULL;
+	struct ast_rtp_glue *glue;
+	struct ast_rtp_instance *rtp = NULL;
+	struct ast_rtp_instance_stats stats;
+	struct evs_attr *attr;
+
+	ast_channel_lock(chan);
+	for (p = ast_channel_writetrans(chan); p; p = p->next) {
+		if (p->t && p->t->newpvt == lintoevs_new) {
+			enc_pvt = p;
+			enc = p->pvt;
+		}
+	}
+	for (p = ast_channel_readtrans(chan); p; p = p->next) {
+		if (p->t && p->t->newpvt == evstolin_new) {
+			dec = p->pvt;
+		}
+	}
+	if (!enc || !enc->encoder) {
+		goto done;
+	}
+	glue = ast_rtp_instance_get_glue(ast_channel_tech(chan)->type);
+	if (glue && glue->get_rtp_info) {
+		glue->get_rtp_info(chan, &rtp);
+	}
+	memset(&stats, 0, sizeof(stats));
+	if (!rtp || ast_rtp_instance_get_stats(rtp, &stats, AST_RTP_INSTANCE_STAT_ALL)) {
+		goto done;
+	}
+	if (!enc->have_stats) {
+		enc->have_stats = 1;
+	} else if (++enc->have_stats > EVS_TUNE_WINDOW) {
+		const int first = enc->tx_count == 0 && enc->rx_count == 0;
+		const double tx = loss_window(stats.txcount, enc->tx_count, stats.txploss, enc->tx_ploss);
+		const double rx = loss_window(stats.rxcount, enc->rx_count, stats.rxploss, enc->rx_ploss);
+
+		enc->tx_loss = first ? tx : (enc->tx_loss + tx) / 2;
+		enc->rx_loss = first ? rx : (enc->rx_loss + rx) / 2;
+		enc->have_stats = 1;
+		attr = ast_format_get_attribute_data(enc_pvt->f.subclass.format);
+		if (!attr && enc_pvt->explicit_dst) {
+			attr = ast_format_get_attribute_data(enc_pvt->explicit_dst);
+		}
+
+		/* our encoder: channel-aware mode while the peer reports loss */
+		if (!enc->auto_ca && enc->tx_loss >= EVS_CA_ON && (!attr || attr->ch_aw_send != -1)
+			&& !enc->encoder->Opt_AMR_WB) {
+			enc->auto_ca = 1;
+			ast_log(LOG_NOTICE, "EVS %s: peer reports %.1f%% loss -> channel-aware mode\n", ast_channel_name(chan), enc->tx_loss);
+		} else if (enc->auto_ca && enc->tx_loss <= EVS_CA_OFF) {
+			enc->auto_ca = 0;
+			ast_log(LOG_NOTICE, "EVS %s: peer reports %.1f%% loss -> channel-aware mode off\n", ast_channel_name(chan), enc->tx_loss);
+		}
+
+		/* the peer's encoder: ask for channel-aware mode (CMR) while we see loss */
+		if (!attr || (attr->cmr >= 0 && attr->ch_aw_recv != -1)) {
+			const unsigned char rx_mode = dec ? dec->rx_mode : 0xff; /* no decoder: nobody reads the audio */
+
+			if (!enc->cmr_ca && enc->rx_loss >= EVS_CA_ON) {
+				const int swb = rx_mode != 0xff && (rx_mode & 0x70) >= 0x30;
+
+				enc->cmr_ca = 1;
+				enc->cmr_release = 0;
+				enc->cmr_req = (swb ? 0x60 : 0x50) | 0x05; /* CA, offset 3, HI */
+				ast_log(LOG_NOTICE, "EVS %s: %.1f%% loss received -> CMR asks the peer for channel-aware mode\n",
+					ast_channel_name(chan), enc->rx_loss);
+			} else if (enc->cmr_ca && enc->rx_loss <= EVS_CA_OFF) {
+				enc->cmr_ca = 0;
+				if (rx_mode != 0xff) {
+					enc->cmr_req = rx_mode;
+					enc->cmr_release = EVS_CMR_RELEASE;
+				} else {
+					enc->cmr_req = EVS_CMR_NONE;
+				}
+				ast_log(LOG_NOTICE, "EVS %s: %.1f%% loss received -> CMR asks the peer for its mode again\n",
+					ast_channel_name(chan), enc->rx_loss);
+			}
+		}
+	} else {
+		goto done; /* within the window: keep the counters of its start */
+	}
+	enc->tx_count = stats.txcount;
+	enc->tx_ploss = stats.txploss;
+	enc->rx_count = stats.rxcount;
+	enc->rx_ploss = stats.rxploss;
+done:
+	ao2_cleanup(rtp);
+	ast_channel_unlock(chan);
+}
+
+static void *evs_tune_thread(void *data)
+{
+	ast_mutex_lock(&tune_lock);
+	while (!tune_stop) {
+		struct timeval tv = ast_tvadd(ast_tvnow(), ast_samp2tv(EVS_TUNE_MS, 1000));
+		struct timespec ts = { .tv_sec = tv.tv_sec, .tv_nsec = tv.tv_usec * 1000 };
+
+		ast_cond_timedwait(&tune_cond, &tune_lock, &ts);
+		if (tune_stop) {
+			break;
+		}
+		if (tune_encoders > 0) {
+			struct ast_channel_iterator *it;
+			struct ast_channel *chan;
+
+			ast_mutex_unlock(&tune_lock);
+			if ((it = ast_channel_iterator_all_new())) {
+				while ((chan = ast_channel_iterator_next(it))) {
+					evs_tune_channel(chan);
+					ast_channel_unref(chan);
+				}
+				ast_channel_iterator_destroy(it);
+			}
+			ast_mutex_lock(&tune_lock);
+		}
+	}
+	ast_mutex_unlock(&tune_lock);
+	return NULL;
+}
+
 static int unload_module(void)
 {
 	int res;
@@ -1221,6 +1409,15 @@ static int unload_module(void)
 	res |= ast_unregister_translator(&amrwbtoevs);
 #endif
 
+	if (tune_thread_id != AST_PTHREADT_NULL) {
+		ast_mutex_lock(&tune_lock);
+		tune_stop = 1;
+		ast_cond_signal(&tune_cond);
+		ast_mutex_unlock(&tune_lock);
+		pthread_join(tune_thread_id, NULL);
+		tune_thread_id = AST_PTHREADT_NULL;
+		ast_cond_destroy(&tune_cond);
+	}
 	return res;
 }
 
@@ -1245,6 +1442,13 @@ static int load_module(void)
 	if (res) {
 		unload_module();
 		return AST_MODULE_LOAD_DECLINE;
+	}
+	tune_stop = 0;
+	ast_cond_init(&tune_cond, NULL);
+	if (ast_pthread_create_background(&tune_thread_id, NULL, evs_tune_thread, NULL)) {
+		ast_log(LOG_WARNING, "EVS: no thread for the loss adaptation\n");
+		tune_thread_id = AST_PTHREADT_NULL;
+		ast_cond_destroy(&tune_cond);
 	}
 
 	return AST_MODULE_LOAD_SUCCESS;
