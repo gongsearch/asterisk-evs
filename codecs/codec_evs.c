@@ -79,6 +79,8 @@ struct evs_coder_pvt {
 	struct evs_frame rf_slot[EVS_RF_SLOTS];
 	/* 2026-11-30: loss adaptation (tuner thread, under the channel lock) */
 	int auto_ca;                /* encoder: channel-aware mode on, because the peer reports loss (RTCP) */
+	int io_mode;                /* encoder: AMR-WB IO mode in use (-1: none yet), see evs_allowed_mode() */
+	unsigned int io_frames;
 	unsigned char cmr_req;      /* encoder: CMR byte content (T+D bits) we send, EVS_CMR_NONE = none */
 	int cmr_ca;                 /* encoder: our CMR asks the peer for channel-aware mode (we see loss) */
 	int cmr_release;            /* encoder: packets that still carry the request back to rx_mode */
@@ -249,6 +251,7 @@ static int lintoevs_new(struct ast_trans_pvt *pvt)
 	}
 
 	apvt->cmr_req = EVS_CMR_NONE;
+	apvt->io_mode = -1;
 	apvt->encoder->ind_list = apvt->ind_list;
 	apvt->encoder->input_Fs = sample_rate;
 	/* Value range:  0..2, see res/res_format_attr_evs.c */
@@ -367,6 +370,110 @@ static int lintoevs_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	return 0;
 }
 
+/* EVS_MODE_RULES_BEGIN (extracted by tests/test_evs_mode.sh) */
+/*
+ * 2026-11-30: the mode (CMR code: T and D bits, TS 26.445 Table A.3) the encoder may use, from the start
+ * mode or a CMR of the peer: within the negotiated br and bw (bit masks: bit (rate index + 1), bit
+ * (bandwidth + 1); no bit = no limit) and the rates a bandwidth has (NB 5.9-24.4, WB 5.9-128, SWB
+ * 9.6-128, FB 16.4-128 kbit/s); channel-aware mode only with 13.2 kbit/s in WB/SWB, else plain 13.2.
+ * A bandwidth or rate outside: the next lower allowed one, else the next higher. AMR-WB IO: within the
+ * mode-set, a change only at every mode-change-period-th frame, with mode-change-neighbor=1 only to
+ * the neighbouring mode of the set (as RFC 4867 8.1 for AMR-WB).
+ */
+static const int evs_rate_lo[4] = { 0, 0, 3, 5 }, evs_rate_hi[4] = { 6, 11, 11, 11 };
+
+static int evs_rate_ok(unsigned int br, int bwi, int r)
+{
+	return r >= evs_rate_lo[bwi] && r <= evs_rate_hi[bwi] && (!(br & 0x1ffe) || (br & (1u << (r + 1))));
+}
+
+static int evs_bw_ok(unsigned int bw, int bwi)
+{
+	return !(bw & 0x1e) || (bw & (1u << (bwi + 1)));
+}
+
+static int evs_ca_ok(unsigned int br, unsigned int bw, int bwi)
+{
+	return (bwi == 1 || bwi == 2) && evs_bw_ok(bw, bwi) && evs_rate_ok(br, bwi, 4);
+}
+
+static unsigned char evs_allowed_mode(unsigned int br, unsigned int bw, unsigned int mode_set,
+	unsigned int period, unsigned int neighbor, unsigned char mode, int *io_mode, unsigned int *io_frames)
+{
+	static const unsigned char bw_code[4] = { 0x00, 0x20, 0x30, 0x40 };
+	int t = mode & 0x70, d = mode & 0x0f, bwi, r, m;
+
+	if (mode > 0x7f || t == 0x70) {
+		return mode; /* no request, reserved */
+	}
+	if (t == 0x10) { /* AMR-WB IO */
+		const unsigned int set = mode_set & 0x1ff ? mode_set & 0x1ff : 0x1ff;
+		int target = d > 8 ? 8 : d;
+
+		if (!(set & (1u << target))) {
+			for (m = target; m >= 0 && !(set & (1u << m)); m--) {
+			}
+			if (m < 0) {
+				for (m = 0; m <= 8 && !(set & (1u << m)); m++) {
+				}
+			}
+			target = m <= 8 ? m : 8;
+		}
+		if (*io_mode < 0) {
+			*io_mode = target;
+		} else if (target != *io_mode && (period <= 1 || *io_frames % period == 0)) {
+			if (neighbor) {
+				const int dir = target > *io_mode ? 1 : -1;
+
+				for (m = *io_mode + dir; m >= 0 && m <= 8 && !(set & (1u << m)); m += dir) {
+				}
+				if (m >= 0 && m <= 8) {
+					*io_mode = m;
+				}
+			} else {
+				*io_mode = target;
+			}
+		}
+		(*io_frames)++;
+		return 0x10 | *io_mode;
+	}
+	*io_mode = -1;
+	if (t == 0x50 || t == 0x60) {
+		bwi = t == 0x50 ? 1 : 2;
+		if (evs_ca_ok(br, bw, bwi)) {
+			return mode;
+		}
+		t = bw_code[bwi]; /* plain 13.2 kbit/s instead */
+		d = 4;
+	}
+	bwi = t == 0x00 ? 0 : t == 0x20 ? 1 : t == 0x30 ? 2 : 3;
+	if (!evs_bw_ok(bw, bwi)) {
+		for (m = bwi - 1; m >= 0 && !evs_bw_ok(bw, m); m--) {
+		}
+		if (m < 0) {
+			for (m = bwi + 1; m <= 3 && !evs_bw_ok(bw, m); m++) {
+			}
+		}
+		if (m >= 0 && m <= 3) {
+			bwi = m;
+		}
+	}
+	if (!evs_rate_ok(br, bwi, d)) {
+		for (r = d - 1; r >= 0 && !evs_rate_ok(br, bwi, r); r--) {
+		}
+		if (r < 0) {
+			for (r = d + 1; r <= 11 && !evs_rate_ok(br, bwi, r); r++) {
+			}
+		}
+		if (r < 0 || r > 11) { /* no allowed rate in this bandwidth: its nearest valid one */
+			r = d < evs_rate_lo[bwi] ? evs_rate_lo[bwi] : d > evs_rate_hi[bwi] ? evs_rate_hi[bwi] : d;
+		}
+		d = r;
+	}
+	return bw_code[bwi] | d;
+}
+/* EVS_MODE_RULES_END */
+
 static struct ast_frame *lintoevs_frameout(struct ast_trans_pvt *pvt)
 {
 	struct evs_coder_pvt *apvt = pvt->pvt;
@@ -378,12 +485,16 @@ static struct ast_frame *lintoevs_frameout(struct ast_trans_pvt *pvt)
 	int samples = 0; /* Output samples */
 
 	struct evs_attr *attr = ast_format_get_attribute_data(pvt->f.subclass.format);
-	const int mode = attr ? attr->mode_current :
+	/* 2026-11-30: the start mode or the peer's CMR, within the negotiated limits (evs_allowed_mode()) */
+	const int mode = attr ? evs_allowed_mode(attr->br_send, attr->bw_send, attr->mode_set, attr->mode_change_period,
+			attr->mode_change_neighbor, attr->mode_current, &apvt->io_mode, &apvt->io_frames) :
 		((0x20 >> apvt->encoder->Opt_AMR_WB) + PRIMARY_16400); /* 0x20 is WB */
 	const int cmr = attr ? attr->cmr : 0;
-	/* 2026-11-30: channel-aware mode while the peer reports loss (offset 3, HI), from WB/SWB/FB */
+	/* 2026-11-30: channel-aware mode while the peer reports loss (offset 3, HI), from WB/SWB/FB - if allowed */
+	const int ca_bwi = (mode & 0x70) >= 0x30 ? 2 : 1;
 	const int mode_eff = apvt->auto_ca && (mode & 0x70) >= 0x20 && (mode & 0x70) <= 0x40
-		? ((mode & 0x70) >= 0x30 ? 0x60 : 0x50) | 0x05 : mode;
+		&& (!attr || evs_ca_ok(attr->br_send, attr->bw_send, ca_bwi))
+		? (ca_bwi == 2 ? 0x60 : 0x50) | 0x05 : mode;
 	const int bandwidth = (mode_eff & 0x70);
 	unsigned int bit_rate = (mode_eff & 0x0f);
 

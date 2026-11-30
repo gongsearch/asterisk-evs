@@ -33,8 +33,12 @@ It applies to plain Asterisk 24 on its own. Together with [asterisk-amr](https:/
 * The decoder follows the receiver of the reference implementation (`lib_dec/EvsRXlib.c`): frames as on the wire
   (`VOIP_RTPDUMP`), native concealment and comfort noise.
 * All TS 26.445 SDP parameters are negotiated (`br`, `bw`, `ch-aw-recv`, `cmr`, `dtx`, `hf-only`, `max-red`,
-  `mode-set`, `evs-mode-switch`, channels …); a CMR from the peer is applied by the encoder. Without `br` in the
-  peer's SDP the encoder starts with 24.4 kbit/s (as VoLTE networks do), not with the highest rate of the bandwidth.
+  `mode-set`, `evs-mode-switch`, channels …). Without `br` in the peer's SDP the encoder starts with 24.4 kbit/s
+  (as VoLTE networks do), not with the highest rate of the bandwidth.
+* A CMR from the peer is applied **within the negotiated limits**: bit-rate within `br`, bandwidth within `bw` and
+  the rates that bandwidth has, channel-aware mode only where 13.2 kbit/s in WB/SWB is allowed (else plain 13.2);
+  a request outside gets the next lower allowed value, else the next higher. In AMR-WB IO mode the `mode-set`,
+  `mode-change-period` and `mode-change-neighbor` apply (as for AMR-WB in RFC 4867 8.1).
 
 **RTP payload format (TS 26.445 Annex A)**
 * **Canonical form inside Asterisk:** `res_rtp_asterisk` converts every received payload into Header-Full and back into
@@ -138,6 +142,8 @@ With `autoload=no` in `modules.conf`, load `res_format_attr_evs.so` and `codec_e
   (`evsPayload_unpackFrame`): every frame type of EVS Primary and AMR-WB IO, CMR variants, Compact/Header-Full rules,
   collision padding, `hf-only`, multi-frame incl. NO_DATA/SPEECH_LOST, truncation (1.2 million checks; build with
   `-fsanitize=address,undefined`).
+* `test_evs_mode.sh` – unit test of the encoder's mode rules (`br`, `bw`, rates per bandwidth, channel-aware mode,
+  AMR-WB IO `mode-set`/`mode-change-period`/`mode-change-neighbor`).
 * `check_evs.c`, `repack_evs.c` – check payloads sent by Asterisk (format, frame types, partial copies, decoded level) and
   repack frames into other formats, loss and channel counts for the decoder tests.
 * `mk_rtpdump.py` – the same packets with the same loss for the reference decoder
