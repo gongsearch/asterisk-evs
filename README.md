@@ -1,7 +1,7 @@
 # 3GPP EVS for Asterisk
 
 > **This is a fork of [traud/asterisk-evs](https://github.com/traud/asterisk-evs), ported to Asterisk 24
-> and the 3GPP reference implementation 16.3.0, and extended** (branch `asterisk-24`): Compact and
+> and the 3GPP reference implementation TS 26.443 v19.0.0 (codec version 16.3.0), and extended** (branch `asterisk-24`): Compact and
 > Header-Full format, several frames per packet, packet loss concealment, channel-aware mode, DTX,
 > multi-channel sessions, and EVS AMR-WB IO <-> AMR-WB without transcoding.
 > It applies to plain Asterisk 24 on its own; together with [asterisk-amr](https://github.com/gongsearch/asterisk-amr)
@@ -34,8 +34,10 @@ EVS AMR-WB IO <-> AMR-WB translators; without it, it has the EVS <-> slin transl
 	patch -p0 <./asterisk-evs/codec_evs.patch
 	patch -p0 <./asterisk-evs/build_evs.patch
 
-Reference implementation (floating point, TS 26.443 **16.3.0** – the 3GPP packages 17.0 to 19.0
-contain the same code; the fixed-point TS 26.442 has a different API and is not supported):
+Reference implementation (floating point, TS 26.443 **v19.0.0**, the newest package as of
+2026-11). Its source archive (`26443-i00-ANSI-C_source_code.zip`, Nov 2021) is the codec version
+**16.3.0**: 3GPP has not changed the C code since then, so the packages 16.3.0 to 19.0.0 build the
+same codec. The fixed-point TS 26.442 has a different API and is not supported:
 
 	wget https://www.3gpp.org/ftp/Specs/archive/26_series/26.443/26443-j00.zip
 	unzip -qq 26443-j00.zip && unzip -qq 26443-*-ANSI-C_source_code.zip
