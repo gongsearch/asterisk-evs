@@ -14,7 +14,11 @@ adaptation, and EVS AMR-WB IO <-> AMR-WB without transcoding.**
 ## Part of a set
 
 Five repositories for Asterisk 24 that are used together on a production system (VoLTE and SIP trunks, DECT
-phones, softphones). Each one also works on its own.
+phones, softphones). Each one also works on its own; [asterisk-hd-voice](https://github.com/gongsearch/asterisk-hd-voice)
+builds, tests and installs all of them with one script.
+
+[![build](https://github.com/gongsearch/asterisk-evs/actions/workflows/build.yml/badge.svg)](https://github.com/gongsearch/asterisk-evs/actions/workflows/build.yml)
+(every push: Asterisk 24.0.0 with the whole set built and tested)
 
 | Repository | What it adds |
 |---|---|
@@ -23,6 +27,7 @@ phones, softphones). Each one also works on its own.
 | [asterisk-opus](https://github.com/gongsearch/asterisk-opus) (branch `asterisk-24`) | open-source Opus transcoding with libopus 1.6: FEC, DRED, deep PLC, FEC adapted to the reported loss |
 | [asterisk-plc](https://github.com/gongsearch/asterisk-plc) | packet loss concealment for G.711 and G.722 |
 | [asterisk-codec-align](https://github.com/gongsearch/asterisk-codec-align) | re-INVITEs bridged call legs to a common codec, so Asterisk does not transcode; comfort noise for DTX legs, RTCP quality samples |
+| [asterisk-hd-voice](https://github.com/gongsearch/asterisk-hd-voice) | `compile.sh`: builds, tests and installs Asterisk 24 with all five |
 
 **Packet loss across the set:** every decoder conceals lost packets itself (no jitter buffer needed), so
 Asterisk's `genericplc` can stay off.
@@ -87,6 +92,8 @@ It applies to plain Asterisk 24 on its own. Together with [asterisk-amr](https:/
 * **Redundancy:** while the peer reports 10 % loss or more (after channel-aware mode, which protects at the same
   bit-rate) the frame before each packet is sent once more, unless `max-red` is below 20 ms. Received copies of frames
   already delivered are removed before a jitter buffer, so it sees ordinary 20 ms packets.
+* **`evs show`** (CLI): what the loss handling did since the module was loaded – lost frames concealed and decoded from partial copies, empty jitter-buffer frames filled, malformed packets, the peer's mode requests followed, channel-aware mode switched on, our CMR requests for channel-aware mode and loss windows ignored as implausible – and
+  the encoders/decoders in use (like `opus show`).
 
 **Interworking**
 * **EVS AMR-WB IO <-> AMR-WB (A.2.4) without transcoding:** two translators repack the bit-identical frames and ask the

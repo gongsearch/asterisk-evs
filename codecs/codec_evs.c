@@ -15,6 +15,7 @@
 #include "asterisk/module.h"
 #include "asterisk/translate.h"         /* for ast_trans_pvt, etc */
 #include "asterisk/channel.h"           /* for ast_channel_writetrans, iterators */
+#include "asterisk/cli.h"               /* for ast_cli_entry (evs show) */
 #include "asterisk/lock.h"              /* for ast_mutex_t, ast_cond_t */
 #include "asterisk/rtp_engine.h"        /* for ast_rtp_instance_get_stats */
 #include "asterisk/utils.h"             /* for ast_pthread_create_background */
@@ -32,6 +33,19 @@
 #define BUFFER_SAMPLES (16 * L_FRAME48k) /* 2026-11-29: 16 frames at 48 kHz (was 5760 = 6 frames) */
 #define BUFFER_BYTES   (MAX_BITS_PER_FRAME + 7) / 8
 #define EVS_MAX_CONCEAL 5 /* lost frames (100 ms) we conceal at most per gap */
+
+/* 2026-12-01: statistics since the module was loaded, for "evs show" (like "opus show") */
+static struct evs_usage {
+	int decoders;            /* decoders in use (encoders: tune_encoders) */
+	int lost_concealed;      /* lost frames concealed by the decoder (sequence gaps, frames marked lost) */
+	int partial_copies;      /* lost frames decoded from a partial copy (channel-aware mode of the peer) */
+	int jb_frames;           /* empty frames of a jitter buffer: comfort noise or concealment */
+	int malformed;           /* malformed RTP payloads (treated as lost) */
+	int peer_requests;       /* mode changes the peer requested (CMR) for our encoder */
+	int ca_on;               /* our encoder switched to channel-aware mode (the peer reports loss) */
+	int cmr_ca;              /* our CMR asked the peer for channel-aware mode (we see loss) */
+	int implausible;         /* loss windows ignored as implausible (broken receiver report, sequence jump) */
+} usage;
 #define EVS_RF_SLOTS 32   /* look-ahead buffer of the channel-aware mode (frames) */
 #define	EVS_SAMPLES    320
 
@@ -354,6 +368,7 @@ static int evstolin_new(struct ast_trans_pvt *pvt)
 	apvt->rx_mode = 0xff; /* not known yet */
 
 	ast_debug(3, "Created decoder (3GPP EVS) with sample rate %d\n", sample_rate);
+	ast_atomic_fetchadd_int(&usage.decoders, +1);
 	return 0;
 }
 
@@ -741,8 +756,10 @@ static void rf_decode_until(struct ast_trans_pvt *pvt, long ts)
 			}
 			if (pc) {
 				evs_decode_ex(pvt, pc, 1, nct); /* lost frame from its partial copy (FRAMEMODE_FUTURE) */
+				ast_atomic_fetchadd_int(&usage.partial_copies, 1);
 			} else {
 				evs_decode_ex(pvt, NULL, 0, 0); /* conceal / comfort noise */
+				ast_atomic_fetchadd_int(&usage.lost_concealed, 1);
 			}
 		}
 		rf_drop(apvt, apvt->rf_out_ts);
@@ -826,6 +843,7 @@ static int evstolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 			ast_debug(3, "EVS decoder: interpolated frame from the jitter buffer -> native PLC/CNG\n");
 			evs_decode_one(pvt, NULL);
 			apvt->plc_frames++;
+			ast_atomic_fetchadd_int(&usage.jb_frames, 1);
 			if (apvt->have_ts) {
 				apvt->next_ts += 20;
 			}
@@ -834,11 +852,15 @@ static int evstolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	}
 	n = evs_unpack(f->data.ptr, f->datalen, 1, &cmr, fr, EVS_MAX_FRAMES);
 	if (n < 0) {
+		ast_atomic_fetchadd_int(&usage.malformed, 1);
 		if (apvt->bad_packets++ % 500 == 0) {
 			ast_log(LOG_WARNING, "malformed EVS RTP payload (%d bytes), treated as lost (%u so far)\n",
 				f->datalen, apvt->bad_packets);
 		}
 	} else if (attr && cmr != EVS_CMR_NONE && (cmr & 0x7f) != 0x7f) {
+		if (attr->mode_current != (cmr & 0x7f)) {
+			ast_atomic_fetchadd_int(&usage.peer_requests, 1);
+		}
 		attr->mode_current = cmr & 0x7f; /* change-mode request (T and D bits) for our encoder */
 	}
 
@@ -887,6 +909,7 @@ static int evstolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 			break;
 		}
 		evs_decode_one(pvt, NULL);
+		ast_atomic_fetchadd_int(&usage.lost_concealed, 1);
 		if (apvt->have_ts) {
 			apvt->next_ts += 20;
 		}
@@ -947,6 +970,8 @@ static void evstolin_destroy(struct ast_trans_pvt *pvt)
 
 	destroy_decoder(apvt->decoder);
 	ast_free(apvt->decoder);
+	apvt->decoder = NULL;
+	ast_atomic_fetchadd_int(&usage.decoders, -1);
 
 	ast_debug(3, "Destroyed decoder (3GPP EVS)\n");
 }
@@ -1436,6 +1461,7 @@ static void evs_tune_channel(struct ast_channel *chan)
 		const double rx = loss_window(stats.rxcount, enc->rx_count, stats.rxploss, enc->rx_ploss, 0);
 
 		if (tx < 0 || rx < 0) {
+			ast_atomic_fetchadd_int(&usage.implausible, 1);
 			ast_debug(1, "EVS %s: implausible loss window (%s), ignored\n", ast_channel_name(chan),
 				tx < 0 ? "sent: more lost than sent" : "received: sequence jump");
 		}
@@ -1455,6 +1481,7 @@ static void evs_tune_channel(struct ast_channel *chan)
 		if (!enc->auto_ca && enc->tx_loss >= EVS_CA_ON && (!attr || attr->ch_aw_send != -1)
 			&& !enc->encoder->Opt_AMR_WB) {
 			enc->auto_ca = 1;
+			ast_atomic_fetchadd_int(&usage.ca_on, 1);
 			ast_log(LOG_NOTICE, "EVS %s: peer reports %.1f%% loss -> channel-aware mode\n", ast_channel_name(chan), enc->tx_loss);
 		} else if (enc->auto_ca && enc->tx_loss <= EVS_CA_OFF) {
 			enc->auto_ca = 0;
@@ -1469,6 +1496,7 @@ static void evs_tune_channel(struct ast_channel *chan)
 				const int swb = rx_mode != 0xff && (rx_mode & 0x70) >= 0x30;
 
 				enc->cmr_ca = 1;
+				ast_atomic_fetchadd_int(&usage.cmr_ca, 1);
 				enc->cmr_release = 0;
 				enc->cmr_req = (swb ? 0x60 : 0x50) | 0x05; /* CA, offset 3, HI */
 				ast_log(LOG_NOTICE, "EVS %s: %.1f%% loss received -> CMR asks the peer for channel-aware mode\n",
@@ -1527,9 +1555,46 @@ static void *evs_tune_thread(void *data)
 	return NULL;
 }
 
+static char *handle_cli_evs_show(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
+{
+	struct evs_usage u;
+
+	switch (cmd) {
+	case CLI_INIT:
+		e->command = "evs show";
+		e->usage =
+			"Usage: evs show\n"
+			"       Displays EVS encoder/decoder utilization and what the loss handling did since the module was loaded.\n";
+		return NULL;
+	case CLI_GENERATE:
+		return NULL;
+	}
+	if (a->argc != 2) {
+		return CLI_SHOWUSAGE;
+	}
+	u = usage;
+	ast_cli(a->fd, "%d/%d encoders/decoders are in use.\n", tune_encoders, u.decoders);
+	ast_cli(a->fd, "Lost frames:        %d concealed, %d decoded from partial copies (channel-aware mode of the peer)\n",
+		u.lost_concealed, u.partial_copies);
+	ast_cli(a->fd, "Jitter buffer:      %d empty frames filled (comfort noise in DTX pauses or concealment)\n", u.jb_frames);
+	ast_cli(a->fd, "Malformed packets:  %d (treated as lost)\n", u.malformed);
+	ast_cli(a->fd, "Our encoder:        %d mode requests (CMR) of the peer followed, channel-aware mode %d times on (the peer reports loss)\n",
+		u.peer_requests, u.ca_on);
+	ast_cli(a->fd, "The peer's encoder: asked %d times for channel-aware mode (we see loss)\n", u.cmr_ca);
+	ast_cli(a->fd, "Loss windows:       %d ignored as implausible (broken receiver report, sequence jump)\n", u.implausible);
+	ast_cli(a->fd, "Redundancy:         switched by res_rtp_asterisk, see the NOTICE \"EVS: peer reports ... redundancy on/off\"\n");
+	return CLI_SUCCESS;
+}
+
+static struct ast_cli_entry cli[] = {
+	AST_CLI_DEFINE(handle_cli_evs_show, "Display EVS codec utilization and loss handling."),
+};
+
 static int unload_module(void)
 {
 	int res;
+
+	ast_cli_unregister_multiple(cli, ARRAY_LEN(cli));
 
 	res = ast_unregister_translator(&evstolin);
 	res |= ast_unregister_translator(&lintoevs);
@@ -1578,6 +1643,7 @@ static int load_module(void)
 		unload_module();
 		return AST_MODULE_LOAD_DECLINE;
 	}
+	ast_cli_register_multiple(cli, ARRAY_LEN(cli));
 	tune_stop = 0;
 	ast_cond_init(&tune_cond, NULL);
 	if (ast_pthread_create_background(&tune_thread_id, NULL, evs_tune_thread, NULL)) {
