@@ -1,8 +1,8 @@
 # 3GPP EVS for Asterisk 24
 
 **Transcoding and pass-through of 3GPP Enhanced Voice Services (EVS, "HD Voice+", the VoLTE codec) for Asterisk
-24 – the complete RTP payload format of TS 26.445 Annex A, loss concealment, channel-aware mode with automatic
-adaptation, and EVS AMR-WB IO <-> AMR-WB without transcoding.**
+24 – the complete RTP payload format of TS 26.445 Annex A, loss concealment, redundancy adapted to the reported loss,
+channel-aware mode, and EVS AMR-WB IO <-> AMR-WB without transcoding.**
 
 > This repository (branch `asterisk-24`) is based on the work of **Alexander Traud**,
 > [traud/asterisk-evs](https://github.com/traud/asterisk-evs) – ported to Asterisk 24 and the 3GPP reference
@@ -35,9 +35,11 @@ Asterisk's `genericplc` can stay off.
 | Codec | Recovery and concealment |
 |---|---|
 | Opus | in-band FEC of the next packet, then Deep REDundancy (DRED, up to 1 s from later packets), then the neural deep PLC of libopus; the FEC strength follows the loss the peer reports via RTCP |
-| EVS | partial copies of channel-aware mode and redundant frames (both switched on by the reported loss), then the concealment of the 3GPP decoder; comfort noise in DTX pauses |
+| EVS | redundant frames (switched on by the reported loss; partial copies of a peer's channel-aware mode are used), then the concealment of the 3GPP decoder; comfort noise in DTX pauses |
 | AMR, AMR-WB | redundant frames (RFC 4867, switched on by the reported loss), then the concealment of the OpenCORE decoder; CMR asks the peer for a lower bit rate (against congestion) |
 | G.711, G.722 | waveform substitution in the spirit of ITU-T G.711 Appendix I, at 8 and 16 kHz |
+
+Which protection pays off at which loss was measured with ViSQOL: [measured speech quality](https://github.com/gongsearch/asterisk-hd-voice#measured-speech-quality).
 
 ## What this repository contains
 
@@ -84,13 +86,14 @@ It applies to plain Asterisk 24 on its own. Together with [asterisk-amr](https:/
 * **Channel-aware mode (partial redundancy):** the encoder sends partial copies when the peer asks for them
   (`ch-aw-recv=2/3/5/7`, or a CA CMR); the decoder decodes with a look-ahead of the partial copy offset, so a lost
   frame is decoded from its copy, like the jitter buffer of the reference implementation.
-* **Automatic adaptation** (every 2 s, 10 s windows, 5 % on / 2 % off):
-  * the peer reports loss in its RTCP receiver reports → our encoder switches to channel-aware mode (13.2 kbit/s,
-    offset 3, HI), unless the peer said `ch-aw-recv=-1`;
-  * we see loss of the peer's stream → our CMR asks the peer for channel-aware mode (Header-Full packet), and for its
-    former mode once the loss is gone – unless the peer takes no CMR (`cmr=-1`) or we said `ch-aw-recv=-1`.
-* **Redundancy:** while the peer reports 10 % loss or more (after channel-aware mode, which protects at the same
-  bit-rate) the frame before each packet is sent once more, unless `max-red` is below 20 ms. Received copies of frames
+* **Automatic channel-aware mode: off since 2026-12-01** (`EVS_AUTO_CA` in `codec_evs.c` brings it back). Measured with
+  ViSQOL (German speech, random loss), 13.2 kbit/s channel-aware is worse than plain 24.4 kbit/s at every loss rate up to
+  20 % (MOS 3.80/3.53/3.12 vs 4.48/4.09/3.39 at 0/10/20 %), and 24.4 kbit/s with redundancy is better than both
+  ([measurements](https://github.com/gongsearch/asterisk-hd-voice#measured-speech-quality)). When it is switched on, the
+  peer's reported loss makes our encoder use channel-aware mode, and loss we see makes our CMR ask the peer for it.
+* **Redundancy:** while the peer reports 3 % loss or more (off below 1 %; was 10 % before the measurements) the frame
+  before each packet is sent once more, unless `max-red` is below 20 ms: MOS 4.47/4.41/4.26 instead of 4.20/4.09/3.39
+  at 5/10/20 % loss. Received copies of frames
   already delivered are removed before a jitter buffer, so it sees ordinary 20 ms packets.
 * **`evs show`** (CLI): what the loss handling did since the module was loaded – lost frames concealed and decoded from partial copies, empty jitter-buffer frames filled, malformed packets, the peer's mode requests followed, channel-aware mode switched on, our CMR requests for channel-aware mode and loss windows ignored as implausible – and
   the encoders/decoders in use (like `opus show`).

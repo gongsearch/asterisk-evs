@@ -251,11 +251,11 @@
 + * 2026-11-30: EVS sending: several frames per packet when the leg's framing (ptime; pjsip: use_ptime=yes)
 + * is 40 ms or more (Header-Full then; a SID/NO_DATA frame sends at once), and redundancy (RFC 4867 4.5
 + * style, A.2.3: the frame before the packet once more, the packet's timestamp one frame earlier) while
-+ * the peer reports EVS_RED_ON percent loss in its RTCP receiver reports - later than the channel-aware
-+ * mode of codec_evs (5 %), which protects at the same bit-rate - unless the peer's max-red is 0.
++ * the peer reports EVS_RED_ON percent loss in its RTCP receiver reports, unless the peer's max-red is 0.
++ * 2026-12-01: from 3 % (was 10): ViSQOL, 24.4 kbit/s, random loss 5/10/20 %: MOS 4.47/4.41/4.26 vs 4.20/4.09/3.39.
 + */
-+#define EVS_RED_ON    10.0
-+#define EVS_RED_OFF   3.0
++#define EVS_RED_ON    3.0
++#define EVS_RED_OFF   1.0
 +#define EVS_RED_CHECK 250      /* packets between two checks (5 s) */
 +#define EVS_TX_MAX_FPP 4
 +

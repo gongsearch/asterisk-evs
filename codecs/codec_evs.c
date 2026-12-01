@@ -1394,6 +1394,12 @@ static struct ast_translator amrwbtoevs = {
  */
 #define EVS_TUNE_MS     2000
 #define EVS_TUNE_WINDOW 5      /* polls per window (10 s): RTCP reports arrive every ~5 s */
+/* 2026-12-01: channel-aware mode (ours and the CMR asking the peer for it) switched off - measured with ViSQOL
+ * (German speech, random loss 0-20 %), 13.2 kbit/s channel-aware is worse than plain 24.4 kbit/s at every loss
+ * rate (MOS 3.80/3.63/3.53/3.12 vs 4.48/4.20/4.09/3.39 at 0/5/10/20 %), and 24.4 with redundancy (res_rtp_asterisk,
+ * from 3 % reported loss) is better still (4.48/4.47/4.41/4.26). EVS_AUTO_CA 1 brings it back (e.g. for tests
+ * with bursty radio loss). */
+#define EVS_AUTO_CA     0
 #define EVS_CA_ON       5.0    /* percent loss */
 #define EVS_CA_OFF      2.0
 #define EVS_CMR_RELEASE 100    /* packets that carry the request back to the old mode */
@@ -1478,7 +1484,7 @@ static void evs_tune_channel(struct ast_channel *chan)
 		}
 
 		/* our encoder: channel-aware mode while the peer reports loss */
-		if (!enc->auto_ca && enc->tx_loss >= EVS_CA_ON && (!attr || attr->ch_aw_send != -1)
+		if (EVS_AUTO_CA && !enc->auto_ca && enc->tx_loss >= EVS_CA_ON && (!attr || attr->ch_aw_send != -1)
 			&& !enc->encoder->Opt_AMR_WB) {
 			enc->auto_ca = 1;
 			ast_atomic_fetchadd_int(&usage.ca_on, 1);
@@ -1492,7 +1498,7 @@ static void evs_tune_channel(struct ast_channel *chan)
 		if (!attr || (attr->cmr >= 0 && attr->ch_aw_recv != -1)) {
 			const unsigned char rx_mode = dec ? dec->rx_mode : 0xff; /* no decoder: nobody reads the audio */
 
-			if (!enc->cmr_ca && enc->rx_loss >= EVS_CA_ON) {
+			if (EVS_AUTO_CA && !enc->cmr_ca && enc->rx_loss >= EVS_CA_ON) {
 				const int swb = rx_mode != 0xff && (rx_mode & 0x70) >= 0x30;
 
 				enc->cmr_ca = 1;
