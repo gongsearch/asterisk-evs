@@ -124,7 +124,7 @@
  	unsigned short seqno;		/*!< Sequence number, RFC 3550, page 13. */
  	struct ast_sched_context *sched;
  	struct ast_rtcp *rtcp;
-@@ -4383,6 +4390,287 @@
+@@ -4383,6 +4390,292 @@
   */
  #define SSRC_MAPPING_ELEM_CMP(elem, value) ((elem).instance == (value))
  
@@ -304,10 +304,15 @@
 +
 +		if (tx->check_count && rtp->txcount > tx->check_count) {
 +			const int lost = (int) (lost_total - tx->check_lost);
-+			const double pct = lost > 0 ? 100.0 * lost / (rtp->txcount - tx->check_count) : 0.0;
++			const unsigned int sent = rtp->txcount - tx->check_count;
++			const double pct = lost > 0 ? 100.0 * lost / sent : 0.0;
 +			const int max_red = evs_leg_max_red(instance, codec);
 +
-+			if (!tx->red && pct >= EVS_RED_ON && (max_red < 0 || max_red >= 20)) {
++			/* 2026-12-01: more lost than sent is impossible - a broken receiver report (seen from a VoLTE
++			 * network once in a long call: +41279 lost at once, then 0 %); ignore that window */
++			if (lost > (int) sent) {
++				ast_debug(1, "EVS: implausible RTCP receiver report (%d lost of %u sent), ignored\n", lost, sent);
++			} else if (!tx->red && pct >= EVS_RED_ON && (max_red < 0 || max_red >= 20)) {
 +				tx->red = 1;
 +				ast_log(LOG_NOTICE, "EVS: peer reports %.1f%% loss -> redundancy on (frame before each packet)\n", pct);
 +			} else if (tx->red && pct <= EVS_RED_OFF) {
@@ -412,7 +417,7 @@
  /*! \pre instance is locked */
  static int ast_rtp_destroy(struct ast_rtp_instance *instance)
  {
-@@ -4441,6 +4729,9 @@
+@@ -4441,6 +4734,9 @@
  	}
  
  	AST_VECTOR_FREE(&rtp->transport_wide_cc.packet_statistics);
@@ -422,7 +427,7 @@
  
  	ao2_cleanup(rtp->lasttxformat);
  	ao2_cleanup(rtp->lastrxformat);
-@@ -5307,6 +5598,7 @@
+@@ -5307,6 +5603,7 @@
  	}
  #endif
  
@@ -430,7 +435,7 @@
  	if (frame->frametype == AST_FRAME_VOICE) {
  		pred = rtp->lastts + frame->samples;
  
-@@ -5405,6 +5697,13 @@
+@@ -5405,6 +5702,13 @@
  		rtp->lastts = frame->ts * rate;
  	}
  
@@ -444,7 +449,7 @@
  	ast_rtp_instance_get_remote_address(instance, &remote_address);
  
  	/* If we know the remote address construct a packet and send it out */
-@@ -5449,6 +5748,11 @@
+@@ -5449,6 +5753,11 @@
  			put_unaligned_time24(rtpheader + 17, now_msw, now_lsw);
  		}
  
@@ -456,7 +461,7 @@
  		/* If retransmissions are enabled, we need to store this packet for future use */
  		if (rtp->send_buffer) {
  			struct ast_rtp_rtcp_nack_payload *payload;
-@@ -7454,6 +7758,17 @@
+@@ -7454,6 +7763,17 @@
  		return -1;
  	}
  
@@ -474,7 +479,7 @@
  	/* If the payload coming in is not one of the negotiated ones then send it to the core, this will cause formats to change and the bridge to break */
  	if (ast_rtp_codecs_find_payload_code(ast_rtp_instance_get_codecs(instance1), bridged_payload) == -1) {
  		ast_debug_rtp(1, "(%p, %p) RTP unsupported payload type received\n", instance, instance1);
-@@ -8203,6 +8518,11 @@
+@@ -8203,6 +8523,11 @@
  	rtp->f.seqno = seqno;
  	rtp->f.stream_num = rtp->stream_num;
  

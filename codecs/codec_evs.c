@@ -1378,11 +1378,21 @@ AST_MUTEX_DEFINE_STATIC(tune_lock);
 static ast_cond_t tune_cond;
 static int tune_stop;
 
-static double loss_window(unsigned int count, unsigned int last_count, unsigned int lost, unsigned int last_lost)
+/*
+ * Loss in percent of one window, or -1 if implausible (2026-12-01): sent (tx) - the peer cannot lose more
+ * packets than we sent; seen once from a VoLTE network: +41279 lost in one receiver report, then 0 %.
+ * Received (rx) - more packets lost plus received than 20 ms packets fit into the window twice
+ * (a sequence number jump). Such a window is ignored and the previous loss kept.
+ */
+#define EVS_WINDOW_PKTS (EVS_TUNE_WINDOW * EVS_TUNE_MS / 20)
+static double loss_window(unsigned int count, unsigned int last_count, unsigned int lost, unsigned int last_lost, int tx)
 {
 	const unsigned int n = count - last_count;
 	const int l = (int) (lost - last_lost);
 
+	if (l > 0 && (tx ? (unsigned int) l > n : n + l > 2 * EVS_WINDOW_PKTS)) {
+		return -1.0;
+	}
 	return n && l > 0 ? 100.0 * l / (n + l) : 0.0;
 }
 
@@ -1422,11 +1432,19 @@ static void evs_tune_channel(struct ast_channel *chan)
 		enc->have_stats = 1;
 	} else if (++enc->have_stats > EVS_TUNE_WINDOW) {
 		const int first = enc->tx_count == 0 && enc->rx_count == 0;
-		const double tx = loss_window(stats.txcount, enc->tx_count, stats.txploss, enc->tx_ploss);
-		const double rx = loss_window(stats.rxcount, enc->rx_count, stats.rxploss, enc->rx_ploss);
+		const double tx = loss_window(stats.txcount, enc->tx_count, stats.txploss, enc->tx_ploss, 1);
+		const double rx = loss_window(stats.rxcount, enc->rx_count, stats.rxploss, enc->rx_ploss, 0);
 
-		enc->tx_loss = first ? tx : (enc->tx_loss + tx) / 2;
-		enc->rx_loss = first ? rx : (enc->rx_loss + rx) / 2;
+		if (tx < 0 || rx < 0) {
+			ast_debug(1, "EVS %s: implausible loss window (%s), ignored\n", ast_channel_name(chan),
+				tx < 0 ? "sent: more lost than sent" : "received: sequence jump");
+		}
+		if (tx >= 0) {
+			enc->tx_loss = first ? tx : (enc->tx_loss + tx) / 2;
+		}
+		if (rx >= 0) {
+			enc->rx_loss = first ? rx : (enc->rx_loss + rx) / 2;
+		}
 		enc->have_stats = 1;
 		attr = ast_format_get_attribute_data(enc_pvt->f.subclass.format);
 		if (!attr && enc_pvt->explicit_dst) {
