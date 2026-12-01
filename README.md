@@ -11,6 +11,29 @@ adaptation, and EVS AMR-WB IO <-> AMR-WB without transcoding.**
 > [Legal note](#legal-note)). Tested with Asterisk 24.0.0 (Debian 13, x86_64), including calls through a German
 > VoLTE network (o2).
 
+## Part of a set
+
+Five repositories for Asterisk 24 that are used together on a production system (VoLTE and SIP trunks, DECT
+phones, softphones). Each one also works on its own.
+
+| Repository | What it adds |
+|---|---|
+| [asterisk-amr](https://github.com/gongsearch/asterisk-amr) (branch `asterisk-24`) | AMR and AMR-WB: transcoding and pass-through, the complete RFC 4867 payload format, redundancy and CMR rate adaptation |
+| **asterisk-evs** (this repository) (branch `asterisk-24`) | 3GPP EVS (the VoLTE codec): transcoding and pass-through, channel-aware mode, CMR, EVS AMR-WB IO <-> AMR-WB |
+| [asterisk-opus](https://github.com/gongsearch/asterisk-opus) (branch `asterisk-24`) | open-source Opus transcoding with libopus 1.6: FEC, DRED, deep PLC, FEC adapted to the reported loss |
+| [asterisk-plc](https://github.com/gongsearch/asterisk-plc) | packet loss concealment for G.711 and G.722 |
+| [asterisk-codec-align](https://github.com/gongsearch/asterisk-codec-align) | re-INVITEs bridged call legs to a common codec, so Asterisk does not transcode; comfort noise for DTX legs, RTCP quality samples |
+
+**Packet loss across the set:** every decoder conceals lost packets itself (no jitter buffer needed), so
+Asterisk's `genericplc` can stay off.
+
+| Codec | Recovery and concealment |
+|---|---|
+| Opus | in-band FEC of the next packet, then Deep REDundancy (DRED, up to 1 s from later packets), then the neural deep PLC of libopus; the FEC strength follows the loss the peer reports via RTCP |
+| EVS | partial copies of channel-aware mode and redundant frames (both switched on by the reported loss), then the concealment of the 3GPP decoder; comfort noise in DTX pauses |
+| AMR, AMR-WB | redundant frames (RFC 4867, switched on by the reported loss), then the concealment of the OpenCORE decoder; CMR asks the peer for a lower bit rate (against congestion) |
+| G.711, G.722 | waveform substitution in the spirit of ITU-T G.711 Appendix I, at 8 and 16 kHz |
+
 ## What this repository contains
 
 | File | Purpose |
@@ -74,16 +97,6 @@ It applies to plain Asterisk 24 on its own. Together with [asterisk-amr](https:/
 
 **Fixes of the original code:** a CMR from the peer was never applied (H bit); decoder output buffer overflow for
 32/48 kHz; the encoder never sent channel-aware frames; multi-channel offers were refused.
-
-### Related repositories
-
-* [asterisk-amr](https://github.com/gongsearch/asterisk-amr) (branch `asterisk-24`): AMR and AMR-WB.
-* [asterisk-opus](https://github.com/gongsearch/asterisk-opus) (branch `asterisk-24`): open-source Opus transcoding with
-  libopus 1.6.
-* [asterisk-codec-align](https://github.com/gongsearch/asterisk-codec-align): re-INVITEs bridged call legs to a common
-  codec (e.g. a VoLTE leg from EVS to G.722), so Asterisk does not transcode; sets the jitter buffer for comfort noise
-  when transcoding stays.
-* [asterisk-plc](https://github.com/gongsearch/asterisk-plc): packet loss concealment for G.711 and G.722.
 
 ## Legal note
 
