@@ -148,6 +148,12 @@ supported:
 	cc -shared -o lib3gpp-evs.so $(ls *.o | grep -vE '^(decoder|encoder)\.o$') -lm
 	sudo cp ./lib3gpp-evs.so /usr/lib/
 
+Or link it statically into `codec_evs.so`, so there is no shared library to install or keep (this is what
+[asterisk-hd-voice](https://github.com/gongsearch/asterisk-hd-voice) does): instead of the last two lines
+
+	ar rcs lib3gpp-evs.a $(ls *.o | grep -vE '^(decoder|encoder)\.o$')
+	sudo cp ./lib3gpp-evs.a /usr/lib/
+
 Then, in the Asterisk source tree:
 
 	./bootstrap.sh
